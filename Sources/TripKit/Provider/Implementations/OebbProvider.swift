@@ -3,8 +3,8 @@ import Foundation
 /// ÖBB Personenverkehr AG (AT)
 public class OebbProvider: AbstractHafasClientInterfaceProvider {
     
-    static let API_BASE = "https://fahrplan.oebb.at/bin/"
-    static let PRODUCTS_MAP: [Product?] = [.highSpeedTrain, .highSpeedTrain, .highSpeedTrain, .highSpeedTrain, .regionalTrain, .suburbanTrain, .bus, .ferry, .subway, .tram, .highSpeedTrain, .onDemand, .highSpeedTrain]
+    static let API_BASE = "https://fahrplan.oebb.at/gate"
+    static let PRODUCTS_MAP: [Product?] = [.highSpeedTrain, .bus, .highSpeedTrain, .highSpeedTrain, .regionalTrain, .suburbanTrain, .bus, .ferry, .subway, .tram, .highSpeedTrain, .onDemand, .highSpeedTrain]
     
     public override var supportedLanguages: Set<String> { ["de"] }
     
@@ -25,11 +25,12 @@ public class OebbProvider: AbstractHafasClientInterfaceProvider {
     
     public init(apiAuthorization: [String: Any]) {
         super.init(networkId: .OEBB, apiBase: OebbProvider.API_BASE, productsMap: OebbProvider.PRODUCTS_MAP)
+        self.mgateEndpoint = OebbProvider.API_BASE
         self.apiAuthorization = apiAuthorization
         apiVersion = "1.54"
-        apiClient = ["id": "OEBB", "type": "IPH", "name": "oebbADHOC", "v": "6020300"]
+        apiClient = ["id": "OEBB", "type": "WEB", "name": "webapp", "l": "vs_webapp", "v": 22001]
         styles = [
-            "WESTbahn Management GmbH|I": LineStyle(shape: .rect, backgroundColor: LineStyle.white, foregroundColor: LineStyle.parseColor("#0077b5"), borderColor: LineStyle.parseColor("#0077b5")),
+            "Westbahn Management GmbH|I": LineStyle(shape: .rect, backgroundColor: LineStyle.white, foregroundColor: LineStyle.parseColor("#0077b5"), borderColor: LineStyle.parseColor("#0077b5")),
             "CAT - CityAirportTrain|R": LineStyle(shape: .rect, backgroundColor: LineStyle.parseColor("#7bbc36"), foregroundColor: LineStyle.white, borderColor: 0),
         ]
     }
@@ -60,6 +61,16 @@ public class OebbProvider: AbstractHafasClientInterfaceProvider {
             return (m[0], m[1])
         }
         return super.split(address: address)
+    }
+    
+    /// Product class of rail replacement services "Schienenersatzverkehr"
+    static let CLS_SERVICE_REPLACEMENT = 2
+    static let STYLE_SERVICE_REPLACEMENT = LineStyle(shape: .rounded, backgroundColor: LineStyle.parseColor("#ebc81e"), foregroundColor: LineStyle.black)
+    
+    override func newLine(id: String?, network: String?, product: Product?, cls: Int?, name: String?, shortName: String?, number: String?, vehicleNumber: String?) -> Line {
+        let line = super.newLine(id: id, network: network, product: product, cls: cls, name: name, shortName: shortName, number: number, vehicleNumber: vehicleNumber)
+        guard cls == OebbProvider.CLS_SERVICE_REPLACEMENT else { return line }
+        return Line(id: line.id, network: line.network, product: line.product, label: number ?? line.label, name: line.name, number: line.number, vehicleNumber: line.vehicleNumber, style: OebbProvider.STYLE_SERVICE_REPLACEMENT, attr: [.serviceReplacement], message: line.message)
     }
     
     override func getWagonSequenceContext(line: Line, departureStop: StopEvent) -> QueryWagonSequenceContext? {
@@ -98,6 +109,12 @@ public class OebbProvider: AbstractHafasClientInterfaceProvider {
         }
     }
     
+    /// Wagon kinds of locomotives, driving trailers and end cars of multiple units (same bitmask as used by live.oebb.at).
+    private static let WAGON_KIND_END_CAR_MASK = 0x7F | 0x7F9100
+    private static let WAGON_KIND_LOCOMOTIVE_MASK = 0x100
+    /// End cars longer than this (e.g. CityJet) are a complete multiple unit on their own.
+    private static let SINGLE_UNIT_MIN_LENGTH = 34.0
+    
     override func queryWagonSequenceParsing(request: HttpRequest, context: QueryWagonSequenceContext, completion: @escaping (HttpRequest, QueryWagonSequenceResult) -> Void) throws {
         let json = try getResponse(from: request)
         let lineLabel = json["timeTableInfo", "renderedTrainName"].string
@@ -105,6 +122,7 @@ public class OebbProvider: AbstractHafasClientInterfaceProvider {
         var wagonGroups: [WagonGroup] = []
         var wagons: [Wagon] = []
         var currentDestination: String? = nil
+        var isPreviousLocomotive = false
         
         func createNewWagonGroup() {
             if wagons.count > 0 {
@@ -160,17 +178,24 @@ public class OebbProvider: AbstractHafasClientInterfaceProvider {
             
             let wagon = Wagon(number: number == 0 ? nil : number, orientation: nil, trackPosition: trackPosition, attributes: attributes, firstClass: jsonWagon["capacityBusinessClass"].intValue + jsonWagon["capacityFirstClass"].intValue > 0, secondClass: jsonWagon["capacitySecondClass"].intValue > 0, loadFactor: loadFactor, isOpen: !isClosed)
             
-            if currentDestination != destination {
+            let isEndCar = (kind & OebbProvider.WAGON_KIND_END_CAR_MASK) != 0
+            let isLocomotive = (kind & OebbProvider.WAGON_KIND_LOCOMOTIVE_MASK) != 0
+            let isSingleUnit = isEndCar && !isLocomotive && jsonWagon["lengthOverBuffers"].doubleValue > OebbProvider.SINGLE_UNIT_MIN_LENGTH
+            
+            if currentDestination != destination || isSingleUnit {
                 currentDestination = destination
                 createNewWagonGroup()
                 wagons.append(wagon)
-            } else if kind != 0 && wagons.count > 0 {
-                currentDestination = destination
+                if isSingleUnit {
+                    createNewWagonGroup()
+                }
+            } else if isEndCar && wagons.count > 0 && !isPreviousLocomotive {
                 wagons.append(wagon)
                 createNewWagonGroup()
             } else {
                 wagons.append(wagon)
             }
+            isPreviousLocomotive = isLocomotive
         }
         createNewWagonGroup()
         

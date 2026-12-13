@@ -426,12 +426,53 @@ public class SbbProvider: AbstractNetworkProvider {
                 "language": queryLanguage?.uppercased() ?? defaultLanguage.uppercased()
             ]
         ], requestUrlEncoding: .utf8)
+        
+        // parallel geojson request
+        let requestGroup = DispatchGroup()
+        var success = false
+        var pathRequest: HttpRequest?
+        requestGroup.enter()
+        
+        queryPath(for: context.tripId) { request in
+            pathRequest = request
+            requestGroup.leave()
+        }
+        
+        requestGroup.enter()
         let httpRequest = HttpRequest(urlBuilder: urlBuilder).setHeaders(SbbProvider.GRAPH_QL_HEADERS).setPostPayload(payload)
-        return makeRequest(httpRequest) {
-            try self.refreshTripParsing(request: httpRequest, context: context, completion: completion)
+        let task = makeRequest(httpRequest) {
+            success = true
+            requestGroup.leave()
         } errorHandler: { err in
             completion(httpRequest, .failure(err))
+            requestGroup.leave()
         }
+        
+        requestGroup.notify(queue: .global()) {
+            guard success else { return }
+            do {
+                try self.refreshTripParsing(request: httpRequest, context: context) { (request, response) in
+                    switch response {
+                    case let .success(context, from, via, to, trips, messages):
+                        guard let trip = trips.first, let pathRequest else {
+                            completion(httpRequest, .failure(ParseError(reason: "empty trip response")))
+                            return
+                        }
+                        do {
+                            let newLegs = try self.addGeoJsonToLegs(request: pathRequest, legs: trip.legs)
+                            completion(httpRequest, .success(context: context, from: from, via: via, to: to, trips: [Trip(id: trip.id, from: trip.from, to: trip.to, legs: newLegs, duration: trip.duration, fares: trip.fares, refreshContext: trip.refreshContext)], messages: messages))
+                        } catch {
+                            completion(httpRequest, .failure(error))
+                        }
+                    default:
+                        completion(httpRequest, response)
+                    }
+                }
+            } catch {
+                completion(httpRequest, .failure(error))
+            }
+        }
+        return task
     }
     
     override func refreshTripParsing(request: HttpRequest, context: RefreshTripContext, completion: @escaping (HttpRequest, QueryTripsResult) -> Void) throws {
@@ -450,8 +491,15 @@ public class SbbProvider: AbstractNetworkProvider {
             completion(HttpRequest(urlBuilder: UrlBuilder()), .invalidId)
             return AsyncRequest(task: nil)
         }
-        let urlBuilder = UrlBuilder(path: SbbProvider.API_BASE + context.urlPath, encoding: .utf8)
-        let httpRequest = HttpRequest(urlBuilder: urlBuilder).setUserAgent(SbbProvider.USER_AGENT).setHeaders(getHeaders(urlBuilder))
+        let urlBuilder = UrlBuilder(path: SbbProvider.GRAPH_QL, encoding: .utf8)
+        let payload = encodeJson(dict: [
+            "query": TrainFormationsQuery,
+            "variables": [
+                "tripId": context.tripId,
+                "language": queryLanguage?.uppercased() ?? defaultLanguage.uppercased()
+            ]
+        ], requestUrlEncoding: .utf8)
+        let httpRequest = HttpRequest(urlBuilder: urlBuilder).setHeaders(SbbProvider.GRAPH_QL_HEADERS).setPostPayload(payload)
         return makeRequest(httpRequest) {
             try self.queryWagonSequenceParsing(request: httpRequest, context: context, completion: completion)
         } errorHandler: { err in
@@ -460,62 +508,99 @@ public class SbbProvider: AbstractNetworkProvider {
     }
     
     override func queryWagonSequenceParsing(request: HttpRequest, context: QueryWagonSequenceContext, completion: @escaping (HttpRequest, QueryWagonSequenceResult) -> Void) throws {
+        guard let context = context as? SbbWagonSequenceContext else {
+            throw ParseError(reason: "illegal context type")
+        }
         let json = try getResponse(from: request)
+        
+        // The response contains one formation per train leg of the trip; select the one departing at the leg's departure station
+        let formations = json["data", "trainFormations"].arrayValue
+        let formationJson: JSON
+        if let match = formations.first(where: { $0["originFormation", "stationId"].string == context.stationId }) {
+            formationJson = match["originFormation"]
+        } else if formations.count == 1 {
+            formationJson = formations[0]["originFormation"]
+        } else {
+            throw ParseError(reason: "failed to find train formation")
+        }
         
         let wagonSize = 20.0
         var sectors: [StationTrackSector] = []
         
         var travelDirection: WagonSequence.TravelDirection? = nil
-        switch json["departure", "operationalOrientation"].stringValue {
+        switch formationJson["leavingDirection"].stringValue {
         case "LEFT": travelDirection = .left
         case "RIGHT": travelDirection = .right
         default: travelDirection = nil
         }
         var wagonGroups: [WagonGroup] = []
-        for wagonGroupJson in json["departure", "trains"].arrayValue {
+        var previousWagonHadNoPassage = false
+        for wagonGroupJson in formationJson["trainGroups"].arrayValue {
+            let destination = wagonGroupJson["destination"].string
             var wagons: [Wagon] = []
-            for wagonJson in wagonGroupJson["trainComponents"].arrayValue {
-                let number = Int(wagonJson["label"].stringValue)
-                
-                let sectorName = wagonJson["boardingPosition"].stringValue
-                let start = sectors.last?.end ?? 0
-                let trackPosition = StationTrackSector(sectorName: sectorName, start: start, end: start + wagonSize)
-                if let lastSector = sectors.last, lastSector.sectorName == sectorName {
-                    sectors.removeLast()
-                    sectors.append(StationTrackSector(sectorName: sectorName, start: lastSector.start, end: lastSector.end + wagonSize))
-                } else {
-                    sectors.append(StationTrackSector(sectorName: sectorName, start: start, end: start + wagonSize))
-                }
-                
-                let firstClass = wagonJson["trainElement", "passengerClass"].string == "FIRST"
-                let secondClass = wagonJson["trainElement", "passengerClass"].string == "SECOND"
-                var attributes: [WagonAttributes] = []
-                for attributeStr in wagonJson["trainElement", "attributes"].arrayValue {
-                    let attribute: WagonAttributes.AttributeType?
-                    switch attributeStr.stringValue {
-                    case "AbteilKinderwagen": attribute = .cabinInfant
-                    case "NiederflurEinstieg": attribute = .boardingAid
-                    case "AbteilRollstuhl": attribute = .wheelchairSpace
-                    case "AbteilVeloPl": attribute = .bikeSpace
-                    default: attribute = nil
+            var uics: [String] = []
+            
+            func appendWagonGroup() {
+                // Use the UIC number as designation, so that the train type can be determined with `SbbProvider.TrainType.parse(from:)`.
+                // Prefer a vehicle whose train type is known (e.g. a coach instead of a locomotive).
+                let designation = uics.first(where: { TrainType.parse(from: $0) != nil }) ?? uics.first ?? ""
+                wagonGroups.append(WagonGroup(designation: designation, wagons: wagons, destination: destination, lineLabel: nil))
+                wagons = []
+                uics = []
+            }
+            
+            for sectionJson in wagonGroupJson["sections"].arrayValue {
+                let sectorName = sectionJson["name"].stringValue
+                for wagonJson in sectionJson["cars"].arrayValue {
+                    let number = Int(wagonJson["number"].stringValue)
+                    
+                    let start = sectors.last?.end ?? 0
+                    let trackPosition = StationTrackSector(sectorName: sectorName, start: start, end: start + wagonSize)
+                    if let lastSector = sectors.last, lastSector.sectorName == sectorName {
+                        sectors.removeLast()
+                        sectors.append(StationTrackSector(sectorName: sectorName, start: lastSector.start, end: lastSector.end + wagonSize))
+                    } else {
+                        sectors.append(StationTrackSector(sectorName: sectorName, start: start, end: start + wagonSize))
                     }
-                    if let attribute = attribute {
-                        attributes.append(WagonAttributes(attribute: attribute, state: .undefined))
+                    
+                    let firstClass = wagonJson["class"].string == "FIRST"
+                    let secondClass = wagonJson["class"].string == "SECOND"
+                    var attributes: [WagonAttributes] = []
+                    for attributeStr in wagonJson["attributes"].arrayValue {
+                        let types: [WagonAttributes.AttributeType]
+                        switch attributeStr.stringValue {
+                        case "ABTEILKINDERWAGEN": types = [.cabinInfant]
+                        case "NF": types = [.boardingAid]
+                        case "RS": types = [.wheelchairSpace, .toiletWheelchair]
+                        case "VO": types = [.bikeSpace]
+                        case "WR": types = [.bistro]
+                        case "FA": types = [.zoneFamily]
+                        case "RZ": types = [.zoneQuiet]
+                        default: types = []
+                        }
+                        attributes.append(contentsOf: types.map({ WagonAttributes(attribute: $0, state: .undefined) }))
                     }
-                }
-                
-                let loadFactor = parseLoadFactor(from: wagonJson["occupancy"])
-                let closed = wagonJson["closed"].boolValue
-                wagons.append(Wagon(number: number, orientation: nil, trackPosition: trackPosition, attributes: attributes, firstClass: firstClass, secondClass: secondClass, loadFactor: loadFactor, isOpen: !closed))
-                
-                if wagonJson["displayNoPassageIcon"].boolValue {
-                    wagonGroups.append(WagonGroup(designation: "", wagons: wagons, destination: wagonGroupJson["direction"].string, lineLabel: nil))
-                    wagons = []
+                    
+                    let loadFactor = parseLoadFactor(from: wagonJson["occupancy"])
+                    let closed = wagonJson["closed"].boolValue
+                    wagons.append(Wagon(number: number == 0 ? nil : number, orientation: nil, trackPosition: trackPosition, attributes: attributes, firstClass: firstClass, secondClass: secondClass, loadFactor: loadFactor, isOpen: !closed))
+                    if let uic = wagonJson["carUic"].string {
+                        uics.append(uic)
+                    }
+                    
+                    // No passage to the next wagon marks the end of a wagon group (e.g. two coupled multiple units).
+                    // The flag may be set on both wagons adjacent to the gap. If the previous wagon was already flagged,
+                    // this flag refers to the gap in front of this wagon, so it belongs to the following group.
+                    let noPassage = wagonJson["displayNoPassageIcon"].boolValue
+                    if noPassage && !previousWagonHadNoPassage {
+                        appendWagonGroup()
+                    }
+                    previousWagonHadNoPassage = noPassage
                 }
             }
             
             if wagons.count > 0 {
-                wagonGroups.append(WagonGroup(designation: "", wagons: wagons, destination: wagonGroupJson["direction"].string, lineLabel: nil))
+                appendWagonGroup()
             }
         }
         guard !sectors.isEmpty, !wagonGroups.compactMap({$0.wagons}).isEmpty else {
@@ -527,25 +612,24 @@ public class SbbProvider: AbstractNetworkProvider {
         completion(request, .success(wagonSequence: WagonSequence(travelDirection: travelDirection, wagonGroups: wagonGroups, track: track)))
     }
     
-    private func queryPath(for tripId: String, legs: [Leg], completion: @escaping ([Leg]) -> Void) {
+    private func queryPath(for tripId: String, completion: @escaping (HttpRequest) -> Void) {
         let urlBuilder = UrlBuilder(path: SbbProvider.GRAPH_QL, encoding: .utf8)
         let payload = encodeJson(dict: [
-            "operationName": "getGeoJsonByTripContext",
-            "query": "query getGeoJsonByTripContext($context: String!, $language: LanguageEnum!) {\n  geoJsonByTripContext(context: $context, language: $language) {\n    features\n    bbox\n    __typename\n  }\n}",
+            "query": GeoJsonQuery,
             "variables": [
                 "context": tripId,
                 "language": queryLanguage?.uppercased() ?? defaultLanguage.uppercased()
             ]
         ], requestUrlEncoding: .utf8)
-        let httpRequest = HttpRequest(urlBuilder: urlBuilder).setPostPayload(payload)
+        let httpRequest = HttpRequest(urlBuilder: urlBuilder).setHeaders(SbbProvider.GRAPH_QL_HEADERS).setPostPayload(payload)
         _ = makeRequest(httpRequest) {
-            try self.parseGeoJsonResponse(request: httpRequest, legs: legs, completion: completion)
+            completion(httpRequest)
         } errorHandler: { err in
-            completion(legs)
+            completion(httpRequest)
         }
     }
     
-    private func parseGeoJsonResponse(request: HttpRequest, legs: [Leg], completion: @escaping ([Leg]) -> Void) throws {
+    private func addGeoJsonToLegs(request: HttpRequest, legs: [Leg]) throws -> [Leg] {
         let json = try getResponse(from: request)
         let featuresJson = JSON(parseJSON: json["data", "geoJsonByTripContext", "features"].stringValue).arrayValue
         
@@ -554,11 +638,13 @@ public class SbbProvider: AbstractNetworkProvider {
         let legIds = findInArray(featuresJson, predicate: ["legStart": JSON(booleanLiteral: true)]).map({$0["properties", "legId"].stringValue})
         
         for (idx, leg) in legs.enumerated() {
-            guard let index = legIds[safe: idx] else { continue }
-            var intermediatesJson = findInArray(featuresJson, predicate: [
-                "legId": JSON(stringLiteral: index),
-                "type": JSON(stringLiteral: "endpoint"),
-            ])
+            var intermediatesJson: [JSON] = []
+            if let index = legIds[safe: idx] {
+                intermediatesJson = findInArray(featuresJson, predicate: [
+                    "legId": JSON(stringLiteral: index),
+                    "type": JSON(stringLiteral: "place"),
+                ])
+            }
             let departureJson = intermediatesJson.count > 0 ? intermediatesJson.removeFirst() : nil
             let departure = addCoordToLocation(leg.departure, locationJson: departureJson)
             let arrivalJson = intermediatesJson.count > 0 ? intermediatesJson.removeLast() : nil
@@ -567,10 +653,9 @@ public class SbbProvider: AbstractNetworkProvider {
             switch leg {
             case let leg as PublicLeg:
                 let pathJson = findInArray(featuresJson, predicate: [
-                    "legId": JSON(stringLiteral: "\(index)"),
+                    "legId": JSON(stringLiteral: "\(idx)"),
                     "type": JSON(stringLiteral: "path"),
                     "pathType": JSON(stringLiteral: "transport"),
-                    "generalization": JSON(integerLiteral: 0),
                 ]).last
                 var path: [LocationPoint] = []
                 for coordinatesTuple in pathJson?["geometry", "coordinates"].array ?? [] {
@@ -579,32 +664,11 @@ public class SbbProvider: AbstractNetworkProvider {
                     path.append(LocationPoint(lat: Int(lat * 1e6), lon: Int(lon * 1e6)))
                 }
                 
-                var intermediateStops: [Stop] = []
-                for stopJson in intermediatesJson {
-                    let coord: LocationPoint?
-                    let coordinatesArray = stopJson["geometry", "coordinates"].arrayValue
-                    if coordinatesArray.count == 2, let lat = coordinatesArray[1].double, let lon = coordinatesArray[0].double {
-                        coord = LocationPoint(lat: Int(lat * 1e6), lon: Int(lon * 1e6))
-                    } else {
-                        coord = nil
-                    }
-                    let id: String?
-                    if let idInt = stopJson["properties", "sbb_id"].int {
-                        id = "\(idInt)"
-                    } else {
-                        id = nil
-                    }
-                    if let location = Location(type: id == nil ? .any : .station, id: id, coord: coord, place: nil, name: stopJson["properties", "label"].string) {
-                        intermediateStops.append(Stop(location: location, departure: nil, arrival: nil, message: nil))
-                    }
-                }
-                
-                newLegs.append(PublicLeg(line: leg.line, destination: leg.destination, departure: addLocationToStopEvent(leg.departureStop, location: departure)!, arrival: addLocationToStopEvent(leg.arrivalStop, location: arrival)!, intermediateStops: intermediateStops, message: leg.message, path: path, journeyContext: leg.journeyContext, wagonSequenceContext: leg.wagonSequenceContext, loadFactor: leg.loadFactor))
+                newLegs.append(PublicLeg(line: leg.line, destination: leg.destination, departure: addLocationToStopEvent(leg.departureStop, location: departure)!, arrival: addLocationToStopEvent(leg.arrivalStop, location: arrival)!, intermediateStops: leg.intermediateStops, message: leg.message, path: path, journeyContext: leg.journeyContext, wagonSequenceContext: leg.wagonSequenceContext, loadFactor: leg.loadFactor))
             case let leg as IndividualLeg:
                 let pathJson = findInArray(featuresJson, predicate: [
-                    "legId": JSON(stringLiteral: "\(index)"),
+                    "legId": JSON(stringLiteral: "\(idx)"),
                     "type": JSON(stringLiteral: "path"),
-                    "pathType": JSON(stringLiteral: "walk"),
                 ]).last
                 var path: [LocationPoint] = []
                 for coordinatesTuple in pathJson?["geometry", "coordinates"].array ?? [] {
@@ -619,7 +683,7 @@ public class SbbProvider: AbstractNetworkProvider {
             }
         }
         
-        completion(newLegs)
+        return newLegs
     }
     
     private func findInArray(_ jsonArray: [JSON], predicate: [String: JSON]) -> [JSON] {
@@ -872,6 +936,7 @@ public class SbbProvider: AbstractNetworkProvider {
         guard let from = gql_parsePlace(json: tripSummary["firstStopPlace"]), let to = gql_parsePlace(json: tripSummary["lastStopPlace"]) else {
             throw ParseError(reason: "failed to parse trip from/to")
         }
+        let alternateText = tripSummary["tripStatus"]["alternativeText"].string
         
         var legs: [Leg] = []
         let jsonLegs = tripJson["legs"].arrayValue
@@ -879,7 +944,8 @@ public class SbbProvider: AbstractNetworkProvider {
             let legType = legJson["__typename"].stringValue
             switch legType {
             case "PTRideLeg":
-                let publicLeg = try parsePublicLeg(legJson: legJson["serviceJourney"], legId: "\(legId)", tripId: id, occupancyClass: occupancyClass)
+                let isFirstPublicLeg = legs.filter( { $0 is PublicLeg }).count == 0
+                let publicLeg = try parsePublicLeg(legJson: legJson["serviceJourney"], legId: "\(legId)", tripId: id, occupancyClass: occupancyClass, tripStatusText: isFirstPublicLeg ? alternateText : nil)
                 // Workaround for when AccessLeg does not contain any coordinates
                 if legs.count > 0, let previousLeg = legs[legs.count - 1] as? IndividualLeg, previousLeg.arrival.coord == nil {
                     legs.removeLast()
@@ -940,7 +1006,7 @@ public class SbbProvider: AbstractNetworkProvider {
         completion(Trip(id: "", from: from, to: to, legs: legs, duration: TimeInterval(duration * 60), fares: [], refreshContext: refreshContext))
     }
     
-    private func parsePublicLeg(legJson: JSON, legId: String, tripId: String?, occupancyClass: String) throws -> PublicLeg {
+    private func parsePublicLeg(legJson: JSON, legId: String, tripId: String?, occupancyClass: String, tripStatusText: String? = nil) throws -> PublicLeg {
         let line = gql_parseLine(from: legJson["serviceProducts", 0])
         let destination: Location?
         if let destinationName = legJson["direction"].string {
@@ -986,6 +1052,9 @@ public class SbbProvider: AbstractNetworkProvider {
         guard let arrival = stops.removeLast().arrival else { throw ParseError(reason: "failed to parse leg arrival") }
         
         var messages = Set<String>()
+        if let tripStatusText {
+            messages.insert(tripStatusText)
+        }
         for situationJson in legJson["situations"].arrayValue {
             for broadcastJson in situationJson["broadcastMessages"].arrayValue {
                 guard let detail = broadcastJson["detail"].string?.stripHTMLTags() else { continue }
@@ -1038,8 +1107,8 @@ public class SbbProvider: AbstractNetworkProvider {
             journeyContext = nil
         }
         let wagonSequenceContext: SbbWagonSequenceContext?
-        if let tripId = tripId, line.product == .highSpeedTrain || line.product == .regionalTrain || line.product == .suburbanTrain {
-            wagonSequenceContext = SbbWagonSequenceContext(urlPath: "api/timetable/v1/trips/\(tripId)/\(legId)")
+        if let tripId = tripId, let departureId = departure.location.id, line.product == .highSpeedTrain || line.product == .regionalTrain || line.product == .suburbanTrain {
+            wagonSequenceContext = SbbWagonSequenceContext(tripId: tripId, stationId: departureId)
         } else {
             wagonSequenceContext = nil
         }
@@ -1863,6 +1932,146 @@ public class SbbProvider: AbstractNetworkProvider {
               __typename
             }
             """
+    private let TrainFormationsQuery = """
+        query TrainFormations($tripId: NonEmptyString!, $language: LanguageEnum!) {
+            trainFormations(tripId: $tripId, language: $language) {
+                originFormation {
+                    leavingDirection
+                    stationName
+                    stationId
+                    trainGroups {
+                        sections {
+                            name
+                            cars {
+                                type
+                                number
+                                carUic
+                                class
+                                occupancy
+                                attributes
+                                closed
+                                displayNoPassageIcon
+                            }
+                        }
+                        destination
+                    }
+                }
+            }
+        }
+        """
+    
+    private let GeoJsonQuery = """
+        query getGeoJsonByTripContext($context: String!, $language: LanguageEnum!) {
+            geoJsonByTripContext(context: $context, language: $language) {
+                features
+                bbox
+            }
+        }    
+        """
+    
+    
+    /// Based on:
+    /// - https://www.sbb.ch/de/reiseinformationen/services-im-zug/unsere-zuege.html
+    /// - https://data.sbb.ch/explore/dataset/rollmaterial/information/
+    public enum TrainType {
+        case GIRUNO, ASTORO, FV_DOSTO, ICN, IC2000, IR_DOSTO_NEW, IR_DOSTO, EW_IV, FLIRT_EVO, FLIRT, REGIO_DOSTO, DOMINO, SEETALER, GTW_SEETAL, DPZ, DTZ, MOUETTE
+
+        /// Determines the train type from a UIC vehicle number (12 digits, e.g. "94 85 0 511 014-8").
+        ///
+        /// - Returns `nil` for vehicles that cannot be mapped to exactly one train type
+        ///   (e.g. Re 460 / Re 420, which haul both IC2000 and standard coaches; baggage, service and heritage vehicles).
+        public static func parse(from uic: String) -> TrainType? {
+            let d: [Int] = uic.unicodeScalars
+                .filter { $0.value >= 48 && $0.value <= 57 }
+                .map { Int($0.value) - 48 }
+
+            guard d.count == 11 || d.count == 12 else { return nil }
+            if d.count == 12 && checkDigit(Array(d[0..<11])) != d[11] { return nil }
+
+            let typeCode = d[0] * 10 + d[1]   // 9x = traction unit, 50/51/61 = passenger coach
+            let country = d[2] * 10 + d[3]
+            guard country == 85 else { return nil } // 85 = Switzerland (SBB)
+
+            switch d[0] {
+            case 9:    return tractionType(typeCode: typeCode, d)
+            case 5, 6: return coachType(typeCode: typeCode, d)
+            default:   return nil
+            }
+        }
+
+        /// Locomotives / multiple units: 9X 85 W SSS NNN-C
+        /// W = car position within the multiple unit, SSS = class, NNN = vehicle number
+        private static func tractionType(typeCode: Int, _ d: [Int]) -> TrainType? {
+            let series = d[5] * 100 + d[6] * 10 + d[7]
+            let number = d[8] * 100 + d[9] * 10 + d[10]
+
+            switch typeCode {
+            case 91: // locomotives
+                // Re 450 run exclusively with double-deck push-pull trains (DPZ)
+                return series == 450 ? .DPZ : nil
+
+            case 93, 94: // multiple units (93 = high-speed, 94 = other)
+                switch series {
+                case 500:        return .ICN                                   // RABDe 500
+                case 501 where typeCode == 93:
+                                 return .GIRUNO                                // RABe 501
+                case 502:        return .FV_DOSTO                              // RABDe/RABe 502 (IC200, IR200, IR100)
+                case 503, 610:   return .ASTORO                                // RABe 503 / ETR 610
+                case 511:        return (100...199).contains(number)
+                                    ? .IR_DOSTO                                // RABe 511 101–124 (4-car, upgraded)
+                                    : .REGIO_DOSTO                             // RABe 511 (6-car)
+                case 512:        return .IR_DOSTO_NEW                          // RABe 512
+                case 514:        return .DTZ                                   // RABe 514
+                case 520:        return .GTW_SEETAL                            // RABe 520
+                case 523 where (500...599).contains(number):
+                                 return .MOUETTE                               // RABe 523 501–511
+                case 521...524:  return .FLIRT                                 // RABe 521–524
+                case 530:        return .SEETALER                              // RABe 530
+                case 531...533:  return .FLIRT_EVO                             // RABe 531–533
+                case 560:        return .DOMINO                                // RBDe 560
+                default:         return nil
+                }
+
+            default:
+                return nil
+            }
+        }
+
+        /// Passenger coaches: 5X 85 KD-UU NNN-C
+        /// K = class/category (1 = A, 2 = B, 3 = AB, 8 = dining/driving trailer/special, 9 = baggage/service)
+        /// D = 6 for double-deck coaches, UU = design type
+        private static func coachType(typeCode: Int, _ d: [Int]) -> TrainType? {
+            guard typeCode == 50 || typeCode == 51 || typeCode == 61 else { return nil } // 55 = heritage, 60 = service
+
+            let category = d[4]
+            let deck = d[5]
+            let subtype = d[6] * 10 + d[7]
+
+            if typeCode == 50 && subtype == 43 { return .DOMINO }   // NPZ Domino coaches
+            // IC2000 double-deck coaches, except for the single-deck Bt EW IV control cars (28-94), which are handled as standard coaches below
+            if typeCode == 50 && subtype == 94 && !(category == 2 && deck == 8) { return .IC2000 }
+            if deck == 6 {
+                return (subtype == 33 || subtype == 73) ? .DPZ : nil  // DPZ / DPZplus incl. low-floor intermediate coaches
+            }
+            switch category {
+            case 1, 2, 3, 8:
+                return subtype == 35 ? nil : .EW_IV         // 35 = old NPZ coaches without Domino refurbishment
+            default:
+                return nil
+            }
+        }
+
+        /// UIC check digit: weight the digits alternately by 2 and 1, add up the digit sums,
+        /// check digit = difference to the next multiple of ten.
+        private static func checkDigit(_ digits: [Int]) -> Int {
+            var sum = 0
+            for (i, digit) in digits.enumerated() {
+                let v = digit * (i % 2 == 0 ? 2 : 1)
+                sum += v / 10 + v % 10
+            }
+            return (10 - sum % 10) % 10
+        }
+    }
     
 }
 
@@ -2004,23 +2213,30 @@ public class SbbWagonSequenceContext: QueryWagonSequenceContext {
     
     public override class var supportsSecureCoding: Bool { return true }
     
-    public let urlPath: String
+    public let tripId: String
+    public let stationId: String
     
-    public init(urlPath: String) {
-        self.urlPath = urlPath
+    public init(tripId: String, stationId: String) {
+        self.tripId = tripId
+        self.stationId = stationId
         super.init()
     }
     
     required convenience init?(coder aDecoder: NSCoder) {
-        guard let urlPath = aDecoder.decodeObject(of: NSString.self, forKey: PropertyKey.urlPath) as String? else { return nil }
-        self.init(urlPath: urlPath)
+        guard let stationId = aDecoder.decodeObject(of: NSString.self, forKey: PropertyKey.stationId) as String?, let tripId = aDecoder.decodeObject(of: NSString.self, forKey: PropertyKey.tripId) as String? else {
+            return nil
+        }
+        self.init(tripId: tripId, stationId: stationId)
     }
     
     public override func encode(with aCoder: NSCoder) {
-        aCoder.encode(urlPath, forKey: PropertyKey.urlPath)
+        aCoder.encode(tripId, forKey: PropertyKey.tripId)
+        aCoder.encode(stationId, forKey: PropertyKey.stationId)
     }
     
     struct PropertyKey {
+        static let tripId = "tripId"
+        static let stationId = "stationId"
         static let urlPath = "urlPath"
     }
 }

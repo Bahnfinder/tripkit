@@ -3,17 +3,17 @@ import Foundation
 /// Verkehrsverbund Tirol (AT)
 public class VvtProvider: AbstractHafasClientInterfaceProvider {
     
-    static let API_BASE = "https://smartride.vvt.at/bin/"
+    static let API_BASE = "https://smartride.vvt.at/hamm/gate/"
     static let PRODUCTS_MAP: [Product?] = [.highSpeedTrain, .suburbanTrain, .subway, nil, .tram, .regionalTrain, .bus, .bus, .tram, .ferry, .onDemand, .bus, .regionalTrain, nil, nil, nil]
     
     public override var supportedLanguages: Set<String> { ["de", "en"] }
     
     public init(apiAuthorization: [String: Any]) {
         super.init(networkId: .VVT, apiBase: VvtProvider.API_BASE, productsMap: VvtProvider.PRODUCTS_MAP)
+        self.mgateEndpoint = VvtProvider.API_BASE
         self.apiAuthorization = apiAuthorization
         apiVersion = "1.52"
-        apiClient = ["id": "VAO", "type": "WEB", "name": "webapp", "l": "vs_vvt"]
-        extVersion = "VAO.6"
+        apiClient = ["id": "HAFAS", "type": "WEB", "name": "VVT Routenplaner", "l": "vs_vvt"]
         
         styles = [
             "Innsbrucker Verkehrsbetriebe und Stubaitalbahn GmbH|T1": LineStyle(shape: .rect, backgroundColor: LineStyle.parseColor("#d99796"), foregroundColor: LineStyle.white),
@@ -72,11 +72,11 @@ public class VvtProvider: AbstractHafasClientInterfaceProvider {
         return super.split(address: address)
     }
     
-    override func newLine(id: String?, network: String?, product: Product?, name: String?, shortName: String?, number: String?, vehicleNumber: String?) -> Line {
+    override func newLine(id: String?, network: String?, product: Product?, cls: Int?, name: String?, shortName: String?, number: String?, vehicleNumber: String?) -> Line {
         if product == .tram && name == "HBB" {
             return Line(id: id, network: network, product: .cablecar, label: name, name: "Hungerburgbahn", number: number, vehicleNumber: vehicleNumber, style: lineStyle(network: network, product: .cablecar, label: name), attr: [], message: nil)
         } else {
-            return super.newLine(id: id, network: network, product: product, name: name, shortName: shortName, number: number, vehicleNumber: vehicleNumber)
+            return super.newLine(id: id, network: network, product: product, cls: cls, name: name, shortName: shortName, number: number, vehicleNumber: vehicleNumber)
         }
     }
     
