@@ -50,39 +50,120 @@ public class DbProvider: AbstractNetworkProvider {
 
     /// A Vendo location ID has a name and often coordinates. Its numeric EVA
     /// must never be treated as a GTFS ID or submitted as a fuzzy station name.
-    private struct LegacyStation {
+    private let resolvedStations = NSCache<NSString, Location>()
+
+    struct LegacyStation {
         let name: String
         let position: CLLocation?
 
-        init?(_ id: String) {
-            guard id.hasPrefix("A=") else { return nil }
+        private static func fields(_ id: String) -> [String: String] {
             var fields: [String: String] = [:]
             for part in id.split(separator: "@") {
                 let pair = part.split(separator: "=", maxSplits: 1)
                 if pair.count == 2 { fields[String(pair[0])] = String(pair[1]) }
             }
-            guard let name = fields["O"], !name.isEmpty else { return nil }
-            self.name = name
-            if let x = Double(fields["X"] ?? ""), let y = Double(fields["Y"] ?? ""),
-               abs(x) <= 180e6, abs(y) <= 90e6 {
-                position = CLLocation(latitude: y / 1e6, longitude: x / 1e6)
-            } else {
-                position = nil
-            }
+            return fields
         }
 
-        func matches(_ location: Location) -> Bool {
-            if let position = position {
-                guard location.coord != nil, location.getDistance(from: position) <= 600 else { return false }
-            }
-            func words(_ input: String) -> Set<String> {
-                let text = input.lowercased().replacingOccurrences(of: "hauptbahnhof", with: "hbf")
-                    .replacingOccurrences(of: "straße", with: "str").replacingOccurrences(of: "strasse", with: "str")
-                return Set(text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-            }
-            let a = words(name), b = words(location.name ?? "")
-            return !a.isEmpty && !b.isEmpty && (a == b || (position != nil && a.isSubset(of: b)))
+        init?(_ id: String) {
+            guard id.hasPrefix("A=") else { return nil }
+            let fields = Self.fields(id)
+            guard fields["A"] == "1", let name = fields["O"], !name.isEmpty else { return nil }
+            self.name = name
+            position = Self.position(fields)
         }
+
+        static func position(in id: String) -> CLLocation? {
+            position(fields(id))
+        }
+
+        private static func position(_ fields: [String: String]) -> CLLocation? {
+            if let x = Double(fields["X"] ?? ""), let y = Double(fields["Y"] ?? ""),
+               abs(x) <= 180e6, abs(y) <= 90e6, x != 0 || y != 0 {
+                return CLLocation(latitude: y / 1e6, longitude: x / 1e6)
+            }
+            return nil
+        }
+
+        private func words(_ input: String) -> Set<String> {
+            let text = input.lowercased().replacingOccurrences(of: "hauptbahnhof", with: "hbf")
+                .replacingOccurrences(of: "straße", with: "str").replacingOccurrences(of: "strasse", with: "str")
+                .replacingOccurrences(of: "bahnhof", with: "bhf")
+            return Set(text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        }
+
+        private func score(_ location: Location) -> Int? {
+            guard let title = location.name else { return nil }
+            let full = words(name)
+            let candidate = words(location.getUniqueLongName())
+            guard !full.isEmpty, !candidate.isEmpty else { return nil }
+            if let position = position {
+                guard location.coord != nil, location.getDistance(from: position) <= 600 else { return nil }
+            }
+            if full == candidate { return 0 }
+            guard let position = position else { return nil }
+            // Some feeds omit the municipality or add a platform qualifier.
+            let local = words(String(name.prefix { $0 != "," && $0 != "(" }))
+            if location.place == nil, !local.isEmpty, local == words(title),
+               location.getDistance(from: position) <= 120 { return 1 }
+            if full.isSubset(of: candidate), full.count >= 2, location.getDistance(from: position) <= 200 { return 2 }
+            return nil
+        }
+
+        func match(_ candidates: [Location]) -> Location? {
+            let ranked = candidates.compactMap { item -> (Location, Int, Double)? in
+                guard let rank = score(item) else { return nil }
+                let distance = position.map { item.getDistance(from: $0) } ?? 0
+                return (item, rank, distance)
+            }
+            guard let bestRank = ranked.map({ $0.1 }).min() else { return nil }
+            let best = ranked.filter { $0.1 == bestRank }
+            // A German station may also be listed by neighbouring countries' feeds.
+            let german = best.filter { $0.0.id?.hasPrefix("de_") == true }
+            let ordered = (german.isEmpty ? best : german).sorted { $0.2 < $1.2 }
+            if ordered.count > 1, ordered[1].2 - ordered[0].2 < 30 { return nil }
+            return ordered.first?.0
+        }
+    }
+
+    /// Resolve saved Vendo LIDs before issuing any board or routing request.
+    /// Only the resolved ImTakt ID travels to the planner. Keep the saved ID in the app.
+    private func resolve(_ id: String, legacy: LegacyStation, chain: RunRequest,
+                         completion: @escaping (HttpRequest, Result<Location?, Error>) -> Void) {
+        if let hit = resolvedStations.object(forKey: id as NSString) {
+            completion(request("find"), .success(hit))
+            return
+        }
+        func lookup(_ position: CLLocation?) {
+            var body: [String: Any] = ["limit": 16, "granularity": "station"]
+            if let position = position {
+                body["lat"] = position.coordinate.latitude
+                body["lng"] = position.coordinate.longitude
+            } else {
+                body["query"] = legacy.name.components(separatedBy: ",").reversed()
+                    .map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
+            }
+            let req = request("find", body)
+            chain.track(makeRequest(req) {
+                let candidates = try self.stations(self.getResponse(from: req))
+                if let match = legacy.match(candidates) {
+                    self.resolvedStations.setObject(match, forKey: id as NSString)
+                    completion(req, .success(match))
+                } else if position != nil {
+                    lookup(nil)
+                } else {
+                    completion(req, .success(nil))
+                }
+            } errorHandler: { completion(req, .failure($0)) })
+        }
+        lookup(legacy.position)
+    }
+
+    private func splitStation(_ title: String) -> (name: String, place: String?) {
+        let parts = title.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return (title, nil) }
+        return (parts[1], parts[0])
     }
 
     private func validID(_ id: String) -> Bool {
@@ -92,6 +173,11 @@ public class DbProvider: AbstractNetworkProvider {
     private func point(lat: Double?, lon: Double?) -> LocationPoint? {
         guard let lat = lat, let lon = lon, abs(lat) <= 90, abs(lon) <= 180 else { return nil }
         return LocationPoint(lat: Int((lat * 1e6).rounded()), lon: Int((lon * 1e6).rounded()))
+    }
+
+    private func alias(_ station: Location, id: String) -> Location {
+        Location(type: .station, id: id, coord: station.coord, place: station.place,
+                 name: station.name, products: station.products) ?? station
     }
 
     private func station(_ json: JSON) -> Location? {
@@ -108,7 +194,8 @@ public class DbProvider: AbstractNetworkProvider {
             default: return []
             }
         }
-        return Location(type: .station, id: id, coord: coord, place: nil, name: name,
+        let fields = splitStation(name)
+        return Location(type: .station, id: id, coord: coord, place: fields.place, name: fields.name,
                         products: products.isEmpty ? nil : products)
     }
 
@@ -126,8 +213,20 @@ public class DbProvider: AbstractNetworkProvider {
     public override func suggestLocations(constraint: String, types: [LocationType]?, maxLocations: Int,
                                           completion: @escaping (HttpRequest, SuggestLocationsResult) -> Void) -> AsyncRequest {
         let query = constraint.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Bahnfinder's background repair submits saved IDs here. Do not feed
-        // opaque Vendo identifiers to fuzzy search or silently migrate favourites.
+        // The background service also searches by saved ID. Avoid replacing
+        // the favourite with an ID that older Bahnfinder builds cannot open.
+        if acceptsStations(types), let legacy = LegacyStation(query) {
+            let chain = RunRequest(task: nil)
+            resolve(query, legacy: legacy, chain: chain) { req, result in
+                switch result {
+                case .success(let match):
+                    let locations = match.map { [SuggestedLocation(location: self.alias($0, id: query), priority: 1)] } ?? []
+                    completion(req, .success(locations: locations))
+                case .failure(let error): completion(req, .failure(error))
+                }
+            }
+            return chain
+        }
         guard !query.isEmpty, acceptsStations(types), !query.hasPrefix("A="),
               !(query.count >= 5 && query.allSatisfy(\.isNumber)) else {
             completion(request("find"), .success(locations: []))
@@ -219,25 +318,39 @@ public class DbProvider: AbstractNetworkProvider {
         let limit = maxDepartures > 0 ? min(maxDepartures, 80) : 40
         var body: [String: Any] = ["direction": departures ? "depart" : "arrive", "limit": limit, "windowMinutes": 720]
         if let time = time { body["at"] = Self.seconds.string(from: time) }
-        if let old = LegacyStation(stationId) {
-            body["query"] = old.name
-        } else if validID(stationId) {
-            body["stopId"] = stationId
-        } else {
+        func fetch(_ resolved: String) -> AsyncRequest {
+            body["stopId"] = resolved
+            return load(request("status", body), completion: completion, failure: QueryDeparturesResult.failure) { json in
+                try self.board(json, id: stationId, limit: limit, resolvedID: resolved)
+            }
+        }
+        if let legacy = LegacyStation(stationId) {
+            let chain = RunRequest(task: nil)
+            resolve(stationId, legacy: legacy, chain: chain) { req, result in
+                switch result {
+                case .success(let match):
+                    guard let resolved = match?.id else { return completion(req, .invalidStation) }
+                    chain.track(fetch(resolved))
+                case .failure(let error): completion(req, .failure(error))
+                }
+            }
+            return chain
+        }
+        guard validID(stationId) else {
             completion(request("status"), .invalidStation)
             return AsyncRequest(task: nil)
         }
-        return load(request("status", body), completion: completion, failure: QueryDeparturesResult.failure) { json in
-            try self.board(json, id: stationId, limit: limit)
-        }
+        return fetch(stationId)
     }
 
-    func board(_ json: JSON, id: String, limit: Int) throws -> QueryDeparturesResult {
+    func board(_ json: JSON, id: String, limit: Int, resolvedID: String? = nil) throws -> QueryDeparturesResult {
         guard let stop = station(json["station"]), let rows = json["departures"].array else {
             throw ParseError(reason: "ImTakt: missing station board")
         }
-        if let legacy = LegacyStation(id) {
-            guard legacy.matches(stop) else { return .invalidStation }
+        if let resolvedID = resolvedID {
+            guard stop.id == resolvedID else { return .invalidStation }
+        } else if let legacy = LegacyStation(id) {
+            guard legacy.match([stop]) != nil else { return .invalidStation }
         } else if stop.id != id {
             return .invalidStation
         }
@@ -245,6 +358,10 @@ public class DbProvider: AbstractNetworkProvider {
         // journey context when a row is tapped, including for bus and tram.
         let entries = rows.compactMap { row -> Departure? in
             guard let planned = date(row["plannedTime"]), let context = journey(row) else { return nil }
+            if stop.id != id {
+                context.savedStationID = id
+                context.imTaktStationID = stop.id
+            }
             let predicted = row["realTime"].boolValue ? date(row["predictedTime"]) : nil
             return Departure(plannedTime: planned, predictedTime: predicted, line: line(row),
                              position: row["platform"].string, plannedPosition: row["scheduledPlatform"].string,
@@ -252,7 +369,8 @@ public class DbProvider: AbstractNetworkProvider {
                              capacity: nil, message: message(row), journeyContext: context)
         }
         if !rows.isEmpty && entries.isEmpty { throw ParseError(reason: "ImTakt: no usable board entries") }
-        return .success(departures: [StationDepartures(stopLocation: stop, departures: Array(entries.prefix(limit)), lines: [])])
+        return .success(departures: [StationDepartures(stopLocation: alias(stop, id: id),
+                                                       departures: Array(entries.prefix(limit)), lines: [])])
     }
 
     // MARK: Stops, trips and walks
@@ -270,9 +388,12 @@ public class DbProvider: AbstractNetworkProvider {
                          cancelled: entireRunCancelled || cancelled(json))
     }
 
-    private func stops(_ json: JSON) throws -> [Stop] {
+    private func stops(_ json: JSON, selection: DbJourneyContext? = nil) throws -> [Stop] {
         try json["stops"].arrayValue.map { row in
-            guard let location = station(row["stop"]) else { throw ParseError(reason: "ImTakt: invalid stop") }
+            guard var location = station(row["stop"]) else { throw ParseError(reason: "ImTakt: invalid stop") }
+            if let original = selection?.savedStationID, location.id == selection?.imTaktStationID {
+                location = alias(location, id: original)
+            }
             let all = cancelled(json)
             return Stop(location: location,
                         departure: event(row, at: location, departure: true, entireRunCancelled: all),
@@ -282,8 +403,8 @@ public class DbProvider: AbstractNetworkProvider {
     }
 
     private func vehicle(_ json: JSON, start: StopEvent, end: StopEvent, intermediate: [Stop],
-                         path: [LocationPoint] = []) throws -> PublicLeg {
-        guard let context = journey(json) else { throw ParseError(reason: "ImTakt: missing run ID") }
+                         path: [LocationPoint] = [], selection: DbJourneyContext? = nil) throws -> PublicLeg {
+        guard let context = selection ?? journey(json) else { throw ParseError(reason: "ImTakt: missing run ID") }
         let destination = json["direction"].string.map { Location(anyName: $0) } ?? end.location
         let route = ([start.location] + intermediate.map(\.location) + [end.location]).compactMap(\.coord)
         let coaches = json["line","mode"].string == "rail" ?
@@ -312,11 +433,10 @@ public class DbProvider: AbstractNetworkProvider {
     private func endpoint(_ location: Location) -> Any? {
         if let id = location.id {
             if validID(id) { return ["stopId": id] }
-            if let old = LegacyStation(id) {
-                if let position = old.position {
-                    return ["lat": position.coordinate.latitude, "lng": position.coordinate.longitude]
-                }
-                return old.name
+            // Legacy address and POI IDs refer to coordinates, not stations.
+            if id.hasPrefix("A=2@") || id.hasPrefix("A=4@") || id.hasPrefix("A=16@"),
+               let position = LegacyStation.position(in: id) {
+                return ["lat": position.coordinate.latitude, "lng": position.coordinate.longitude]
             }
         }
         if let point = location.coord {
@@ -327,9 +447,31 @@ public class DbProvider: AbstractNetworkProvider {
 
     public override func queryTrips(from: Location, via: Location?, to: Location, date: Date, departure: Bool,
                                     tripOptions: TripOptions, completion: @escaping (HttpRequest, QueryTripsResult) -> Void) -> AsyncRequest {
-        let context = Context(from: from, via: via, to: to, date: date, departure: departure,
-                              laterContext: nil, earlierContext: nil, tripOptions: tripOptions)
-        return plan(context, later: nil, completion: completion)
+        // Resolve legacy stations once. Paging must reuse the same stops as the initial plan.
+        let chain = RunRequest(task: nil)
+        var points = [from, via, to]
+        let unknown: [QueryTripsResult] = [.unknownFrom, .unknownVia, .unknownTo]
+        func next(_ index: Int) {
+            guard index < points.count else {
+                let context = Context(from: points[0] ?? from, via: points[1], to: points[2] ?? to,
+                                      date: date, departure: departure, laterContext: nil,
+                                      earlierContext: nil, tripOptions: tripOptions)
+                chain.track(plan(context, later: nil, completion: completion))
+                return
+            }
+            guard let id = points[index]?.id, let legacy = LegacyStation(id) else { return next(index + 1) }
+            resolve(id, legacy: legacy, chain: chain) { req, result in
+                switch result {
+                case .success(let match):
+                    guard let match = match else { return completion(req, unknown[index]) }
+                    points[index] = match
+                    next(index + 1)
+                case .failure(let error): completion(req, .failure(error))
+                }
+            }
+        }
+        next(0)
+        return chain
     }
 
     public override func queryMoreTrips(context: QueryTripsContext, later: Bool,
@@ -445,7 +587,7 @@ public class DbProvider: AbstractNetworkProvider {
         let chain = RunRequest(task: nil)
         let run = makeRequest(req) {
             let data = try self.getResponse(from: req)
-            let stops = try self.stops(data)
+            let stops = try self.stops(data, selection: saved)
             guard data["runId"].string == saved.journeyId, stops.count >= 2,
                   let start = stops.first?.departure, let end = stops.last?.arrival else {
                 throw ParseError(reason: "ImTakt: incomplete run")
@@ -454,7 +596,7 @@ public class DbProvider: AbstractNetworkProvider {
             func finish(_ shape: [LocationPoint]) {
                 do {
                     let leg = try self.vehicle(data, start: start, end: end,
-                                               intermediate: Array(stops.dropFirst().dropLast()), path: shape)
+                                               intermediate: Array(stops.dropFirst().dropLast()), path: shape, selection: saved)
                     let trip = Trip(id: saved.journeyId, from: leg.departure, to: leg.arrival, legs: [leg],
                                     duration: leg.arrivalTime.timeIntervalSince(leg.departureTime), fares: [])
                     completion(req, .success(trip: trip, leg: leg))
@@ -717,6 +859,9 @@ public class DbJourneyContext: QueryJourneyDetailContext {
     public override class var supportsSecureCoding: Bool { return true }
     
     public let journeyId: String
+    // Preserve the selected historical ID for Bahnfinder's favourite and stop highlighting.
+    fileprivate var savedStationID: String?
+    fileprivate var imTaktStationID: String?
     
     public init(journeyId: String) {
         self.journeyId = journeyId
@@ -726,10 +871,18 @@ public class DbJourneyContext: QueryJourneyDetailContext {
     required convenience init?(coder aDecoder: NSCoder) {
         guard let journeyId = aDecoder.decodeObject(of: NSString.self, forKey: PropertyKey.journeyId) as String? else { return nil }
         self.init(journeyId: journeyId)
+        if aDecoder.containsValue(forKey: "savedStationID"), aDecoder.containsValue(forKey: "imTaktStationID") {
+            savedStationID = aDecoder.decodeObject(of: NSString.self, forKey: "savedStationID") as String?
+            imTaktStationID = aDecoder.decodeObject(of: NSString.self, forKey: "imTaktStationID") as String?
+        }
     }
     
     public override func encode(with aCoder: NSCoder) {
         aCoder.encode(journeyId, forKey: PropertyKey.journeyId)
+        if let original = savedStationID, let resolved = imTaktStationID {
+            aCoder.encode(original, forKey: "savedStationID")
+            aCoder.encode(resolved, forKey: "imTaktStationID")
+        }
     }
     
     struct PropertyKey {

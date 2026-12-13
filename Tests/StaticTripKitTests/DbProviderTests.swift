@@ -17,6 +17,9 @@ final class DbProviderTests: XCTestCase {
     func testBoardAndSavedContext() throws {
         let data: JSON = ["station": station, "departures": [row]]
         guard case .success(let boards) = try provider.board(data, id: oldID, limit: 25) else { return XCTFail() }
+        XCTAssertEqual(boards.first?.stopLocation.id, oldID)
+        XCTAssertEqual(boards.first?.stopLocation.name, "Kaiserstraße")
+        XCTAssertEqual(boards.first?.stopLocation.place, "Neubiberg")
         let item = try XCTUnwrap(boards.first?.departures.first)
         XCTAssertEqual(item.line.product, .bus)
         XCTAssertEqual(item.destination?.name, "Putzbrunn")
@@ -36,10 +39,37 @@ final class DbProviderTests: XCTestCase {
         other["location","lat"].double = 52.5
         let data: JSON = ["station": other, "departures": [row]]
         guard case .invalidStation = try provider.board(data, id: oldID, limit: 25) else { return XCTFail() }
-        provider.queryDepartures(stationId: "8000261", departures: true, time: nil, maxDepartures: 0, equivs: false) { req, result in
+        _ = provider.queryDepartures(stationId: "8000261", departures: true, time: nil, maxDepartures: 0, equivs: false) { req, result in
             XCTAssertNil(req.postPayload)
             guard case .invalidStation = result else { return XCTFail() }
         }
+    }
+
+    func testSplitWithoutSpaceAndKeepUnqualifiedName() throws {
+        var source = station
+        source["name"].string = "Neubiberg,Brunhildenstr."
+        let data: JSON = ["station": source, "departures": [row]]
+        guard case .success(let boards) = try provider.board(data, id: "de_station", limit: 5) else { return XCTFail() }
+        XCTAssertEqual(boards.first?.stopLocation.name, "Brunhildenstr.")
+        XCTAssertEqual(boards.first?.stopLocation.place, "Neubiberg")
+        source["name"].string = "München Hbf"
+        let rail: JSON = ["station": source, "departures": [row]]
+        guard case .success(let trains) = try provider.board(rail, id: "de_station", limit: 5) else { return XCTFail() }
+        XCTAssertEqual(trains.first?.stopLocation.name, "München Hbf")
+        XCTAssertNil(trains.first?.stopLocation.place)
+    }
+
+    func testResolveAmbiguousAndAbbreviatedStops() throws {
+        let legacy = try XCTUnwrap(DbProvider.LegacyStation("A=1@O=Kaiserstr., Neubiberg@X=11666920@Y=48075399"))
+        let coord = LocationPoint(lat: 48075370, lon: 11666973)
+        let stop = try XCTUnwrap(Location(type: .station, id: "de_1", coord: coord, place: "Neubiberg", name: "Kaiserstraße"))
+        let other = try XCTUnwrap(Location(type: .station, id: "de_2", coord: coord, place: "Neubiberg", name: "Rathaus"))
+        let duplicate = try XCTUnwrap(Location(type: .station, id: "de_3", coord: coord, place: "Neubiberg", name: "Kaiserstraße"))
+        XCTAssertEqual(legacy.match([other, stop])?.id, stop.id)
+        XCTAssertNil(legacy.match([stop, duplicate]))
+        XCTAssertNil(legacy.match([other]))
+        let short = try XCTUnwrap(Location(type: .station, id: "de_4", coord: coord, place: nil, name: "Kaiserstraße"))
+        XCTAssertEqual(legacy.match([short])?.id, short.id)
     }
 
     func testMissingContextAndTimetableOnly() throws {

@@ -9,7 +9,7 @@ final class DbProviderTests: XCTestCase {
     func testSearchBoardAndRun() async throws {
         let (_, found) = await provider.suggestLocations(constraint: "Neubiberg", types: [.station])
         guard case .success(let suggestions) = found else { return XCTFail("Search: \(found)") }
-        let kaiser = try XCTUnwrap(suggestions.first { $0.location.name?.contains("Kaiserstraße") == true }?.location)
+        let kaiser = try XCTUnwrap(suggestions.first { $0.location.name == "Kaiserstraße" && $0.location.place == "Neubiberg" }?.location)
         let id = try XCTUnwrap(kaiser.id)
         let (_, nearby) = await provider.queryNearbyLocations(location: Location(lat: 48075370, lon: 11666973),
                                                                maxDistance: 500, maxLocations: 70)
@@ -22,20 +22,44 @@ final class DbProviderTests: XCTestCase {
             let (request, result) = await provider.queryDepartures(stationId: key, time: morning, maxDepartures: 25)
             XCTAssertEqual(request.urlBuilder.build()?.host, "api.imtakt.dev")
             guard case .success(let boards) = result else { return XCTFail("Board: \(result)") }
+            XCTAssertEqual(boards.first?.stopLocation.id, key)
+            XCTAssertEqual(boards.first?.stopLocation.name, "Kaiserstraße")
+            XCTAssertEqual(boards.first?.stopLocation.place, "Neubiberg")
             let rows = try XCTUnwrap(boards.first?.departures)
             XCTAssertTrue(rows.allSatisfy { $0.journeyContext != nil })
             print("IMTAKT departures",rows.count)
-            guard key == id else { continue }
             let context = try XCTUnwrap(rows.first?.journeyContext)
             let (_, detail) = await provider.queryJourneyDetail(context: context)
             guard case .success(_, let leg) = detail else { return XCTFail("Detail: \(detail)") }
-            XCTAssertTrue(([leg.departure,leg.arrival] + leg.intermediateStops.map(\.location)).contains { $0.id == id })
+            let selected = try XCTUnwrap(([leg.departure,leg.arrival] + leg.intermediateStops.map(\.location)).first { $0.id == key })
+            XCTAssertEqual(selected.name, "Kaiserstraße")
+            XCTAssertEqual(selected.place, "Neubiberg")
             XCTAssertGreaterThan(leg.path.count, 1)
             print("IMTAKT run",leg.line.label ?? "",leg.intermediateStops.count,"intermediate stops",leg.path.count,"points")
         }
         let (_, arrival) = await provider.queryDepartures(stationId: id, departures: false, time: morning, maxDepartures: 5)
         guard case .success(let arrivals) = arrival else { return XCTFail("Arrivals: \(arrival)") }
         XCTAssertFalse(arrivals.flatMap(\.departures).isEmpty)
+    }
+
+    func testSavedFavouriteAndTripHistory() async throws {
+        let origin = "A=1@O=Kaiserstrasse, Neubiberg@X=11666920@Y=48075399"
+        let destination = "A=1@O=München Hbf@X=11558335@Y=48140232@U=80@L=8000261@"
+        let (_, found) = await provider.suggestLocations(constraint: origin, types: [.station])
+        guard case .success(let hits) = found else { return XCTFail("Favourite lookup failed") }
+        XCTAssertEqual(hits.first?.location.id, origin)
+        XCTAssertEqual(hits.first?.location.name, "Kaiserstraße")
+        XCTAssertEqual(hits.first?.location.place, "Neubiberg")
+        let (request, result) = await provider.queryTrips(from: Location(id: origin), via: nil,
+                                                         to: Location(id: destination), date: try nextMorning())
+        let data = try XCTUnwrap(request.postPayload?.data(using: .utf8))
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["from", "to"] {
+            let point = try XCTUnwrap(body[key] as? [String: String])
+            XCTAssertTrue(point["stopId"]?.hasPrefix("de_") == true)
+        }
+        guard case .success(_, _, _, _, let trips, _) = result else { return XCTFail("Trip history failed") }
+        XCTAssertFalse(trips.isEmpty)
     }
 
     func testPlanAndRefresh() async throws {
