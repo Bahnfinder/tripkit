@@ -14,6 +14,41 @@ final class DbProviderTests: XCTestCase {
         "alerts": [["header": "Gleiswechsel"]], "tripCancelled": true
     ]
 
+    func testMigrationKeyAndInvalidInput() {
+        let key = "A=1@O=Hafen@X=-12345@Y=-98765"
+        XCTAssertEqual(DbProvider.legacyStationKey(key + "@L=45@"), key)
+        XCTAssertEqual(DbProvider.legacyStationKey("A=1" + key), key)
+        for id in ["A=1@O=A@X=0@Y=0", "8000261", "Master:abc", "A=2@O=A@X=1@Y=1", "de_a"] {
+            var rejected = false
+            provider.resolveLegacyStation(id) { result in
+                if case .failure(let error) = result, error as? DbProvider.StationResolutionError == .invalidInput {
+                    rejected = true
+                }
+            }
+            XCTAssertTrue(rejected)
+        }
+    }
+
+    func testPermanentResolutionDoesNotBreakTiesByCountry() throws {
+        let legacy = try XCTUnwrap(DbProvider.LegacyStation(oldID))
+        let stops = try ["de_1", "at_2"].map {
+            try XCTUnwrap(Location(type: .station, id: $0, coord: LocationPoint(lat: 48075370, lon: 11666970),
+                                   place: "Neubiberg", name: "Kaiserstraße"))
+        }
+        XCTAssertEqual(legacy.match(stops)?.id, "de_1")
+        XCTAssertThrowsError(try legacy.select(stops, permanent: true))
+        XCTAssertEqual(try legacy.select([stops[0]], permanent: true)?.id, "de_1")
+    }
+
+    func testStationIDFromResponseWithoutUnderscore() throws {
+        var item = station
+        item["stationId"].string = "stop-4711"
+        guard case .success(let boards) = try provider.board(["station": item, "departures": []], id: "stop-4711", limit: 1) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(boards.first?.stopLocation.id, "stop-4711")
+    }
+
     func testBoardAndSavedContext() throws {
         let data: JSON = ["station": station, "departures": [row]]
         guard case .success(let boards) = try provider.board(data, id: oldID, limit: 25) else { return XCTFail() }

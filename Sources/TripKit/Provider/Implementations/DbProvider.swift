@@ -15,6 +15,8 @@ public class DbProvider: AbstractNetworkProvider {
 
     private func request(_ path: String, _ body: [String: Any]? = nil) -> HttpRequest {
         let request = HttpRequest(urlBuilder: UrlBuilder(path: Self.API_BASE + path, encoding: .utf8))
+        // Saved station searches can reveal the complete location history.
+        request.containsPrivateLocation = true
         if var body = body {
             body["view"] = "full"
             request.setPostPayload(JSON(body).rawString(options: []))
@@ -66,7 +68,8 @@ public class DbProvider: AbstractNetworkProvider {
         }
 
         init?(_ id: String) {
-            guard id.hasPrefix("A=") else { return nil }
+            let id = id.hasPrefix("A=1A=1@") ? String(id.dropFirst(3)) : id
+            guard id.hasPrefix("A=1@") else { return nil }
             let fields = Self.fields(id)
             guard fields["A"] == "1", let name = fields["O"], !name.isEmpty else { return nil }
             self.name = name
@@ -111,12 +114,26 @@ public class DbProvider: AbstractNetworkProvider {
         }
 
         func match(_ candidates: [Location]) -> Location? {
+            try? select(candidates, permanent: false)
+        }
+
+        func select(_ candidates: [Location], permanent: Bool) throws -> Location? {
             let ranked = candidates.compactMap { item -> (Location, Int, Double)? in
                 guard let rank = score(item) else { return nil }
                 let distance = position.map { item.getDistance(from: $0) } ?? 0
                 return (item, rank, distance)
             }
             guard let bestRank = ranked.map({ $0.1 }).min() else { return nil }
+            if permanent {
+                // A fuzzy tie must survive as a legacy ID, even if a second search
+                // would return only one of the alternatives.
+                let best = ranked.filter { $0.1 == bestRank }.sorted { $0.2 < $1.2 }
+                guard let first = best.first, position != nil, first.2 <= 200 else { return nil }
+                if best.dropFirst().contains(where: { $0.2 - first.2 < 30 }) {
+                    throw StationResolutionError.ambiguous
+                }
+                return first.0
+            }
             let best = ranked.filter { $0.1 == bestRank }
             // A German station may also be listed by neighbouring countries' feeds.
             let german = best.filter { $0.0.id?.hasPrefix("de_") == true }
@@ -126,11 +143,42 @@ public class DbProvider: AbstractNetworkProvider {
         }
     }
 
+    public enum StationResolutionError: Error {
+        case invalidInput, ambiguous, notFound
+    }
+
+    /// Suffixes (including EVA and version) change across DB responses.
+    /// Keep the name as well as both signed coordinates for disambiguation.
+    public static func legacyStationKey(_ id: String) -> String? {
+        guard let station = LegacyStation(id), let point = station.position else { return nil }
+        let x = Int((point.coordinate.longitude * 1e6).rounded())
+        let y = Int((point.coordinate.latitude * 1e6).rounded())
+        return "A=1@O=\(station.name)@X=\(x)@Y=\(y)"
+    }
+
+    /// Resolve for persistence without aliasing the result to the historical ID.
+    @discardableResult
+    public func resolveLegacyStation(_ id: String, completion: @escaping (Result<Location, Error>) -> Void) -> AsyncRequest {
+        guard let key = Self.legacyStationKey(id), let legacy = LegacyStation(key) else {
+            completion(.failure(StationResolutionError.invalidInput))
+            return AsyncRequest(task: nil)
+        }
+        let chain = RunRequest(task: nil)
+        resolve(key, legacy: legacy, chain: chain, permanent: true) { _, result in
+            completion(result.flatMap { location in
+                guard let location = location else { return .failure(StationResolutionError.notFound) }
+                return .success(location)
+            })
+        }
+        return chain
+    }
+
     /// Resolve saved Vendo LIDs before issuing any board or routing request.
     /// Only the resolved ImTakt ID travels to the planner. Keep the saved ID in the app.
-    private func resolve(_ id: String, legacy: LegacyStation, chain: RunRequest,
+    private func resolve(_ id: String, legacy: LegacyStation, chain: RunRequest, permanent: Bool = false,
                          completion: @escaping (HttpRequest, Result<Location?, Error>) -> Void) {
-        if let hit = resolvedStations.object(forKey: id as NSString) {
+        let key = (Self.legacyStationKey(id) ?? id) as NSString
+        if !permanent, let hit = resolvedStations.object(forKey: key) {
             completion(request("find"), .success(hit))
             return
         }
@@ -146,8 +194,8 @@ public class DbProvider: AbstractNetworkProvider {
             let req = request("find", body)
             chain.track(makeRequest(req) {
                 let candidates = try self.stations(self.getResponse(from: req))
-                if let match = legacy.match(candidates) {
-                    self.resolvedStations.setObject(match, forKey: id as NSString)
+                if let match = try legacy.select(candidates, permanent: permanent) {
+                    self.resolvedStations.setObject(match, forKey: key)
                     completion(req, .success(match))
                 } else if position != nil {
                     lookup(nil)
@@ -167,7 +215,10 @@ public class DbProvider: AbstractNetworkProvider {
     }
 
     private func validID(_ id: String) -> Bool {
-        id.contains("_") && !id.contains("@") && !id.contains("/") && !id.contains(" ")
+        !id.isEmpty && !id.hasPrefix("A=") && !id.hasPrefix("Master:") &&
+            !id.hasPrefix("addressAddress") && !id.allSatisfy(\.isNumber) &&
+            !id.contains(where: { $0.isWhitespace || $0 == "@" || $0 == "/" }) &&
+            id.range(of: #"^-?\d+:-?\d+$"#, options: .regularExpression) == nil
     }
 
     private func point(lat: Double?, lon: Double?) -> LocationPoint? {
@@ -233,7 +284,7 @@ public class DbProvider: AbstractNetworkProvider {
             return AsyncRequest(task: nil)
         }
         let limit = maxLocations > 0 ? min(maxLocations, 16) : 16
-        let key = validID(query) ? "stopId" : "query"
+        let key = query.contains("_") && validID(query) ? "stopId" : "query"
         let req = request("find", [key: query, "limit": limit, "granularity": "station"])
         return load(req, completion: completion, failure: SuggestLocationsResult.failure) { json in
             let locations = try self.stations(json).prefix(limit)
@@ -432,7 +483,7 @@ public class DbProvider: AbstractNetworkProvider {
 
     private func endpoint(_ location: Location) -> Any? {
         if let id = location.id {
-            if validID(id) { return ["stopId": id] }
+            if location.type == .station, validID(id) { return ["stopId": id] }
             // Legacy address and POI IDs refer to coordinates, not stations.
             if id.hasPrefix("A=2@") || id.hasPrefix("A=4@") || id.hasPrefix("A=16@"),
                let position = LegacyStation.position(in: id) {

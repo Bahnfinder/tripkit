@@ -6,6 +6,20 @@ import XCTest
 final class DbProviderTests: XCTestCase {
     let provider = DbProvider()
 
+    func testCanonicalStationAndCompatibilityAlias() async throws {
+        let db = DbProvider()
+        let old = "A=1@O=Kaiserstraße, Neubiberg@X=11666920@Y=48075399@L=622352@"
+        let station: Location = try await withCheckedThrowingContinuation { continuation in
+            db.resolveLegacyStation(old) { continuation.resume(with: $0) }
+        }
+        XCTAssertEqual(station.name, "Kaiserstraße")
+        XCTAssertEqual(station.place, "Neubiberg")
+        XCTAssertNotEqual(try XCTUnwrap(station.id), old)
+        let (_, result) = await db.suggestLocations(constraint: old, types: [.station])
+        guard case .success(let hits) = result else { return XCTFail() }
+        XCTAssertEqual(hits.first?.location.id, old)
+    }
+
     func testSearchBoardAndRun() async throws {
         let (_, found) = await provider.suggestLocations(constraint: "Neubiberg", types: [.station])
         guard case .success(let suggestions) = found else { return XCTFail("Search: \(found)") }
@@ -21,6 +35,7 @@ final class DbProviderTests: XCTestCase {
         for key in [id, old] {
             let (request, result) = await provider.queryDepartures(stationId: key, time: morning, maxDepartures: 25)
             XCTAssertEqual(request.urlBuilder.build()?.host, "api.imtakt.dev")
+            XCTAssertTrue(request.containsPrivateLocation)
             guard case .success(let boards) = result else { return XCTFail("Board: \(result)") }
             XCTAssertEqual(boards.first?.stopLocation.id, key)
             XCTAssertEqual(boards.first?.stopLocation.name, "Kaiserstraße")
