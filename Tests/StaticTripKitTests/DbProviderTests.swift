@@ -40,6 +40,31 @@ final class DbProviderTests: XCTestCase {
         XCTAssertEqual(try legacy.select([stops[0]], permanent: true)?.id, "de_1")
     }
 
+    func testPersistentDBNamesAndModes() throws {
+        func pick(_ old: String, _ candidates: [Location]) throws -> String? {
+            let legacy = try XCTUnwrap(DbProvider.LegacyStation("A=1@O=\(old)@X=11000000@Y=48000000"))
+            return try legacy.select(candidates, permanent: true)?.id
+        }
+        func halt(_ name: String, _ mode: Product, _ place: String? = nil, offset: Int = 0) -> Location {
+            Location(type: .station, id: name, coord: LocationPoint(lat: 48000000 + offset, lon: 11000000),
+                     place: place, name: name, products: [mode])!
+        }
+        XCTAssertEqual(try pick("Bahnhof, Teststadt", [halt("Teststadt", .regionalTrain)]), "Teststadt")
+        XCTAssertNil(try pick("Bahnhof, Teststadt", [halt("Teststadt", .bus)]))
+        XCTAssertEqual(try pick("Bahnhof, Teststadt", [halt("Bf. Teststadt", .bus)]), "Bf. Teststadt")
+        XCTAssertEqual(try pick("Teststadt-Hafen", [halt("Hafen", .regionalTrain)]), "Hafen")
+        XCTAssertEqual(try pick("Hafen (U), Teststadt", [halt("U Hafen", .bus), halt("Hafen", .subway)]), "Hafen")
+        XCTAssertNil(try pick("Hafen (U), Teststadt", [halt("U Hafen", .bus)]))
+        XCTAssertEqual(try pick("Hafen (S), Teststadt", [halt("Hafen (Markt)", .suburbanTrain)]), "Hafen (Markt)")
+        XCTAssertNil(try pick("Hafen (S), Teststadt", [halt("Hafen (Süd)", .suburbanTrain)]))
+        XCTAssertNil(try pick("Hafen (Nord), Teststadt", [halt("Hafen", .bus)]))
+        XCTAssertEqual(try pick("Kirche, Dorf (Kreis Teststadt)", [halt("Kirche", .bus, "Dorf")]), "Kirche")
+        XCTAssertEqual(try pick("Riemerling Theodor-Heuss-Straße, Hohenbrunn",
+                                [halt("Th.-Heuss-Str.", .bus, "Riemerling")]), "Th.-Heuss-Str.")
+        XCTAssertNil(try pick("Hafen (U), Teststadt", [halt("Hafen", .subway, offset: 2500)]))
+        XCTAssertThrowsError(try pick("Hafen (U), Teststadt", [halt("Hafen (Tor)", .subway), halt("Hafen (Markt)", .subway)]))
+    }
+
     func testStationIDFromResponseWithoutUnderscore() throws {
         var item = station
         item["stationId"].string = "stop-4711"

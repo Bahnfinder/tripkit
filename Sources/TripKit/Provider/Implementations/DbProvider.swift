@@ -88,11 +88,50 @@ public class DbProvider: AbstractNetworkProvider {
             return nil
         }
 
-        private func words(_ input: String) -> Set<String> {
+        private func tokens(_ input: String) -> [String] {
             let text = input.lowercased().replacingOccurrences(of: "hauptbahnhof", with: "hbf")
                 .replacingOccurrences(of: "straße", with: "str").replacingOccurrences(of: "strasse", with: "str")
                 .replacingOccurrences(of: "bahnhof", with: "bhf")
-            return Set(text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+                .replacingOccurrences(of: "abzweigung", with: "abzw")
+                .replacingOccurrences(of: #"\b([ablk])(?=\d)"#, with: "$1 ", options: .regularExpression)
+            return text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { $0 == "bf" ? "bhf" : String($0) }
+        }
+
+        private func words(_ input: String) -> Set<String> { Set(tokens(input)) }
+
+        // Accept initialled street names only with a substantial unchanged name component
+        // and a second independent anchor (locality or a matching street suffix).
+        private func abbreviated(_ original: String, _ value: String, matchingPlace: Bool = false) -> Bool {
+            let source = tokens(original), result = tokens(value)
+            guard value.contains("."), source.count == result.count, source.count >= 3 else { return false }
+            var identical = 0, distinctive = false
+            for (a, b) in zip(source, result) {
+                if a == b {
+                    identical += 1
+                    if a.count >= 5 { distinctive = true }
+                } else if !a.hasPrefix(b) || !value.lowercased().contains(b + ".") {
+                    return false
+                }
+            }
+            return distinctive && (identical >= 2 || (matchingPlace && identical >= 1))
+        }
+
+        // Restrict administrative abbreviations to the locality. Never discard arbitrary
+        // parentheses in stop names (e.g. Nord/Süd, a street or a different municipality).
+        private var parts: (stop: String, city: String) {
+            let fields = name.components(separatedBy: ",")
+            let stop = fields[0].trimmingCharacters(in: .whitespaces)
+            let city = fields.dropFirst().joined(separator: ",").trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: #"(?i)\s+(?:\(Kreis\b.*|\(Bayern\)|a\.\s*Lech|am Bodensee|bei .+)$"#,
+                                      with: "", options: .regularExpression)
+            return (stop, city)
+        }
+
+        var searchName: String {
+            let (stop, city) = parts
+            let simple = stop.replacingOccurrences(of: #"(?i)\s*\((?:S|U|S\+U|U\+S|tief)\)$"#,
+                                                   with: "", options: .regularExpression)
+            return [city, simple].filter { !$0.isEmpty }.joined(separator: ", ")
         }
 
         private func score(_ location: Location) -> Int? {
@@ -100,16 +139,71 @@ public class DbProvider: AbstractNetworkProvider {
             let full = words(name)
             let candidate = words(location.getUniqueLongName())
             guard !full.isEmpty, !candidate.isEmpty else { return nil }
-            if let position = position {
-                guard location.coord != nil, location.getDistance(from: position) <= 600 else { return nil }
+            guard let position = position else { return full == candidate ? 0 : nil }
+            guard location.coord != nil else { return nil }
+            let distance = location.getDistance(from: position)
+            guard distance <= 600 else { return nil }
+            let (stop, city) = parts
+            let modes = location.products ?? []
+            let rail = modes.contains(.suburbanTrain) || modes.contains(.regionalTrain) || modes.contains(.highSpeedTrain)
+            let metro = modes.contains(.subway)
+            let local = words(stop)
+            let place = words(city)
+            let qualified = local.union(place)
+            let marker = stop.uppercased()
+            let subwayOnly = marker.hasSuffix("(U)")
+            let trainOnly = marker.hasSuffix("(S)") || marker.hasSuffix("(TIEF)")
+            if subwayOnly || trainOnly {
+                // A bus stop called "U Markt" is not necessarily the underground station.
+                guard subwayOnly ? metro : rail else { return nil }
             }
             if full == candidate { return 0 }
-            guard let position = position else { return nil }
-            // Some feeds omit the municipality or add a platform qualifier.
-            let local = words(String(name.prefix { $0 != "," && $0 != "(" }))
-            if location.place == nil, !local.isEmpty, local == words(title),
-               location.getDistance(from: position) <= 120 { return 1 }
-            if full.isSubset(of: candidate), full.count >= 2, location.getDistance(from: position) <= 200 { return 2 }
+            if distance <= 200, qualified == candidate { return 1 }
+            if distance <= 120, !local.isEmpty, local == candidate, location.place == nil { return 2 }
+            if distance <= 160, local.count >= 2, local == candidate, location.place != nil { return 2 }
+            if full.isSubset(of: candidate), full.count >= 2, distance <= 200 { return 3 }
+
+            guard distance <= 200 else { return nil }
+            let modal = Set(["u", "s"])
+            if subwayOnly || trainOnly || marker.hasSuffix("(S+U)") || marker.hasSuffix("(U+S)") {
+                let base = local.subtracting(modal.union(["tief"]))
+                let target = candidate.subtracting(modal)
+                if !base.isEmpty, target == base || target == base.union(place) { return 4 }
+                if subwayOnly || trainOnly, !base.isEmpty, location.place == nil || words(location.place ?? "") == place,
+                   let bracket = title.range(of: #" \([^()]+\)$"#, options: .regularExpression),
+                   words(String(title[bracket])).isDisjoint(with: ["nord", "süd", "ost", "west", "oben", "tief"]),
+                   words(String(title[..<bracket.lowerBound])).subtracting(modal) == base {
+                    return 5
+                }
+            }
+
+            // E.g. "Bahnhof, Neubiberg" vs "Neubiberg", or "Fulda" vs "Fulda Bahnhof".
+            // Require rail service and all remaining name components, not just the city.
+            if rail, !qualified.isEmpty {
+                let base = qualified.subtracting(["bhf"])
+                let target = candidate.subtracting(["bhf"])
+                if !base.isEmpty, base == target, qualified.contains("bhf") || candidate.contains("bhf") { return 5 }
+                // Place-prefixed railway stops such as "Hamburg-Altona" and "Hamburg Jungfernstieg".
+                if city.isEmpty, let split = stop.firstIndex(where: { $0 == "-" || $0 == " " }),
+                   distance <= (stop[split] == "-" ? 160 : 120), stop[..<split].count >= 4 {
+                    let suffix = words(String(stop[stop.index(after: split)...]))
+                    if suffix.count == 1, let direction = suffix.first, ["ost", "west", "nord", "süd"].contains(direction),
+                       candidate == [direction + "bhf"], distance <= 100 { return 6 }
+                    let bare = String(title.prefix { $0 != "(" })
+                    if !suffix.isEmpty, suffix == words(bare), suffix.isDisjoint(with: ["hbf", "bhf", "ost", "west", "nord", "süd"]),
+                       words(title).subtracting(suffix).isDisjoint(with: ["ost", "west", "nord", "süd", "tief"]) {
+                        return 6
+                    }
+                }
+            }
+            if distance <= 50, let municipality = location.place {
+                if words(municipality) == place, abbreviated(stop, title, matchingPlace: true) { return 7 }
+                if abbreviated(stop, municipality + " " + title) { return 7 }
+            }
+            if distance <= 50, local.count >= 2 {
+                let district = title.replacingOccurrences(of: #"(?i)\(Kr\.? [^)]+\)"#, with: "", options: .regularExpression)
+                if district != title, words(district) == local { return 7 }
+            }
             return nil
         }
 
@@ -188,7 +282,7 @@ public class DbProvider: AbstractNetworkProvider {
                 body["lat"] = position.coordinate.latitude
                 body["lng"] = position.coordinate.longitude
             } else {
-                body["query"] = legacy.name.components(separatedBy: ",").reversed()
+                body["query"] = permanent ? legacy.searchName : legacy.name.components(separatedBy: ",").reversed()
                     .map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
             }
             let req = request("find", body)
