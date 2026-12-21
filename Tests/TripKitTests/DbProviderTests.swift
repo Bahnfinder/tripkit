@@ -57,6 +57,24 @@ final class DbProviderTests: XCTestCase {
         XCTAssertFalse(arrivals.flatMap(\.departures).isEmpty)
     }
 
+    func testStreetSidesShareOneEntryAndBoard() async throws {
+        // ImTakt lists each side of this Hamburg bus stop as a station of its own.
+        let (_, found) = await provider.suggestLocations(constraint: "HBF/Steintordamm, Hamburg", types: [.station])
+        guard case .success(let suggestions) = found else { return XCTFail("Search: \(found)") }
+        let entries = suggestions.filter { $0.location.name == "HBF/Steintordamm" }
+        XCTAssertEqual(entries.count, 1)
+        let id = try XCTUnwrap(entries.first?.location.id)
+        let (_, result) = await provider.queryDepartures(stationId: id, time: try nextMorning(), maxDepartures: 40)
+        guard case .success(let boards) = result else { return XCTFail("Board: \(result)") }
+        let rows = try XCTUnwrap(boards.first?.departures)
+        XCTAssertEqual(boards.first?.stopLocation.id, id)
+        XCTAssertEqual(rows.map(\.plannedTime), rows.map(\.plannedTime).sorted())
+        // Both directions of the line pass this stop, one on each side.
+        let directions = Set(rows.filter { $0.line.label == "5" }.compactMap(\.destination?.name))
+        print("IMTAKT street sides", rows.count, "line 5 directions", directions.sorted())
+        XCTAssertGreaterThan(directions.count, 1)
+    }
+
     func testSavedFavouriteAndTripHistory() async throws {
         let origin = "A=1@O=Kaiserstrasse, Neubiberg@X=11666920@Y=48075399"
         let destination = "A=1@O=München Hbf@X=11558335@Y=48140232@U=80@L=8000261@"

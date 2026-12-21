@@ -88,21 +88,82 @@ public class DbProvider: AbstractNetworkProvider {
             return nil
         }
 
-        private func tokens(_ input: String) -> [String] {
-            let text = input.lowercased().replacingOccurrences(of: "hauptbahnhof", with: "hbf")
+        static func tokens(_ input: String) -> [String] {
+            let text = input.lowercased()
+                .replacingOccurrences(of: "(?:omni)?busbahnhof", with: " zob ", options: .regularExpression)
+                .replacingOccurrences(of: "hauptbahnhof", with: "hbf")
                 .replacingOccurrences(of: "straße", with: "str").replacingOccurrences(of: "strasse", with: "str")
                 .replacingOccurrences(of: "bahnhof", with: "bhf")
                 .replacingOccurrences(of: "abzweigung", with: "abzw")
                 .replacingOccurrences(of: #"\b([ablk])(?=\d)"#, with: "$1 ", options: .regularExpression)
-            return text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { $0 == "bf" ? "bhf" : String($0) }
+            return text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map {
+                switch $0 {
+                case "bf": return "bhf"
+                case "busbf", "busbhf": return "zob"
+                default: return String($0)
+                }
+            }
         }
 
-        private func words(_ input: String) -> Set<String> { Set(tokens(input)) }
+        private func words(_ input: String) -> Set<String> { Set(Self.tokens(input)) }
+
+        // MARK: Same stop, several ImTakt stations
+
+        struct Group {
+            let representative: Location
+            let members: [Location]
+        }
+
+        /// ImTakt lists each side of a street (and some foreign feed copies) as a station of
+        /// its own. A Vendo station covered all of them, so treat same-named neighbours as one stop.
+        static func group(_ candidates: [Location], radius: Double = 150) -> [Group] {
+            var groups: [(key: Set<String>, anchor: Location, members: [Location])] = []
+            for item in candidates {
+                let key = Set(tokens(item.getUniqueLongName()))
+                if let index = groups.firstIndex(where: { $0.key == key && distance($0.anchor, item) <= radius }) {
+                    groups[index].members.append(item)
+                } else {
+                    groups.append((key, item, [item]))
+                }
+            }
+            return groups.map { Group(representative: preferred($0.members), members: $0.members) }
+        }
+
+        private static func distance(_ a: Location, _ b: Location) -> Double {
+            guard let point = b.coord, a.coord != nil else { return .infinity }
+            return a.getDistance(from: CLLocation(latitude: Double(point.lat) / 1e6, longitude: Double(point.lon) / 1e6))
+        }
+
+        /// Deterministic, independent of the search position: German feed, most modes, lowest ID.
+        static func preferred(_ members: [Location]) -> Location {
+            members.min { a, b in
+                let germanA = a.id?.hasPrefix("de_") == true, germanB = b.id?.hasPrefix("de_") == true
+                if germanA != germanB { return germanA }
+                let modesA = a.products?.count ?? 0, modesB = b.products?.count ?? 0
+                if modesA != modesB { return modesA > modesB }
+                return (a.id ?? "") < (b.id ?? "")
+            }!
+        }
+
+        // MARK: Names
+
+        /// Vendo platform areas such as "München Hbf Gl.27-36" belong to the station itself.
+        private var title: String {
+            name.replacingOccurrences(of: #"(?i)\s+Gl\.?\s*\d+[a-z]?(?:\s*-\s*\d+[a-z]?)?(?=\s*(?:,|$))"#,
+                                      with: "", options: .regularExpression)
+        }
+
+        /// Vendo meta stations ("HAMBURG") stand for the whole city. Use its main station.
+        var hub: String? {
+            guard !name.contains(","), name.count >= 3, name == name.uppercased(), name != name.lowercased(),
+                  name.allSatisfy({ $0.isLetter || $0 == "-" || $0 == " " }) else { return nil }
+            return name.lowercased().capitalized + " Hbf"
+        }
 
         // Accept initialled street names only with a substantial unchanged name component
         // and a second independent anchor (locality or a matching street suffix).
         private func abbreviated(_ original: String, _ value: String, matchingPlace: Bool = false) -> Bool {
-            let source = tokens(original), result = tokens(value)
+            let source = Self.tokens(original), result = Self.tokens(value)
             guard value.contains("."), source.count == result.count, source.count >= 3 else { return false }
             var identical = 0, distinctive = false
             for (a, b) in zip(source, result) {
@@ -119,7 +180,7 @@ public class DbProvider: AbstractNetworkProvider {
         // Restrict administrative abbreviations to the locality. Never discard arbitrary
         // parentheses in stop names (e.g. Nord/Süd, a street or a different municipality).
         private var parts: (stop: String, city: String) {
-            let fields = name.components(separatedBy: ",")
+            let fields = title.components(separatedBy: ",")
             let stop = fields[0].trimmingCharacters(in: .whitespaces)
             let city = fields.dropFirst().joined(separator: ",").trimmingCharacters(in: .whitespaces)
                 .replacingOccurrences(of: #"(?i)\s+(?:\(Kreis\b.*|\(Bayern\)|a\.\s*Lech|am Bodensee|bei .+)$"#,
@@ -128,31 +189,111 @@ public class DbProvider: AbstractNetworkProvider {
         }
 
         var searchName: String {
+            if let hub = hub { return hub }
             let (stop, city) = parts
             let simple = stop.replacingOccurrences(of: #"(?i)\s*\((?:S|U|S\+U|U\+S|tief)\)$"#,
                                                    with: "", options: .regularExpression)
             return [city, simple].filter { !$0.isEmpty }.joined(separator: ", ")
         }
 
+        private static func captures(_ text: String, _ pattern: String) -> [[String]] {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
+                (1..<match.numberOfRanges).compactMap { Range(match.range(at: $0), in: text).map { String(text[$0]) } }
+            }
+        }
+
+        /// One substitution, insertion, deletion or transposition.
+        private static func nearlyEqual(_ a: String, _ b: String) -> Bool {
+            let x = Array(a), y = Array(b)
+            if x.count == y.count {
+                let diff = x.indices.filter { x[$0] != y[$0] }
+                return diff.count <= 1 || (diff.count == 2 && diff[1] == diff[0] + 1 &&
+                                           x[diff[0]] == y[diff[1]] && x[diff[1]] == y[diff[0]])
+            }
+            guard abs(x.count - y.count) == 1 else { return false }
+            let (long, short) = x.count > y.count ? (x, y) : (y, x)
+            var i = 0
+            while i < short.count, long[i] == short[i] { i += 1 }
+            return Array(long[(i + 1)...]) == Array(short[i...])
+        }
+
+        /// The stop next to the saved position whose words all recur in the other name,
+        /// allowing initials ("A.-Bebel-Str."), cut localities ("Meckl"), joined abbreviations
+        /// ("Skand.kai"), compound spellings ("Helbach-Haus") and a single typo in long words.
+        /// Returns the number of unmatched candidate words for tie-breaking.
+        func containment(_ location: Location) -> Int? {
+            let (stop, city) = parts
+            let original = (stop + " " + city).lowercased()
+            let dotted = Set(Self.captures(original, #"(\p{L}+)\."#).map { Self.tokens($0[0]).joined() })
+            let joined = Self.captures(original, #"(\p{L}{2,})\.(\p{L}{2,})"#).map { ($0[0], $0[1]) }
+            let pieces = Set(joined.flatMap { [$0.0, $0.1] })
+            // A name made only of the town and generic words ("Bahnhof, Teststadt") must not turn into
+            // any stop of that town, and a qualifier ("Hafen (Nord)", "Süd") must recur in the candidate.
+            let distinctive = words(stop).subtracting(words(city)).subtracting(["bhf", "hbf", "str", "s", "u"])
+            let qualifiers = Self.tokens(Self.captures(stop, #"\(([^()]*)\)"#).map { $0[0] }.joined(separator: " "))
+            // Vendo marks some towns with their region, e.g. "Petershausen(Obb)" or "Schönberg (Meckl)".
+            let regions: Set<String> = ["obb", "oberbay", "bay", "bayern", "ndb", "opf", "ofr", "mfr", "ufr", "schwab",
+                                        "württ", "westf", "rheinl", "sachs", "thür", "meckl", "holst", "hess",
+                                        "pfalz", "baden", "brandenb", "oldb", "kr", "kreis"]
+            let required = Set(qualifiers).subtracting(regions).union(Set(Self.tokens(stop)).intersection(["nord", "süd", "ost", "west", "oben", "unten", "tief"]))
+            func variants(_ text: String) -> [[String]] {
+                [Self.tokens(text), Self.tokens(text.replacingOccurrences(of: "-", with: ""))]
+            }
+            func same(_ a: String, _ b: String) -> Bool {
+                a == b || (b.hasPrefix(a) && (dotted.contains(a) || a.count >= 4)) ||
+                    (a.count >= 7 && b.count >= 7 && Self.nearlyEqual(a, b))
+            }
+            func pair(_ p: (String, String), _ b: String) -> Bool {
+                b.count > p.0.count + p.1.count && b.hasPrefix(p.0) && b.hasSuffix(p.1)
+            }
+            var best: Int?
+            for sourceWords in variants(original) {
+                let source = Set(sourceWords).subtracting(pieces)
+                guard !source.isEmpty || !joined.isEmpty else { continue }
+                for candidateWords in variants(location.getUniqueLongName()) {
+                    let candidate = Set(candidateWords)
+                    guard !candidate.isEmpty else { continue }
+                    let covered = candidate.filter { b in source.contains { same($0, b) } || joined.contains { pair($0, b) } }
+                    if source.allSatisfy({ a in candidate.contains { same(a, $0) } }),
+                       joined.allSatisfy({ p in candidate.contains { pair(p, $0) } }) {
+                        best = min(best ?? .max, candidate.count - covered.count)
+                    }
+                    if covered.count == candidate.count,
+                       candidate.contains(where: { b in distinctive.contains { same($0, b) } }),
+                       required.allSatisfy({ a in candidate.contains { same(a, $0) } }) {
+                        best = 0
+                    }
+                }
+            }
+            return best
+        }
+
+        // MARK: Ranking
+
         private func score(_ location: Location) -> Int? {
             guard let title = location.name else { return nil }
-            let full = words(name)
+            let full = words(self.title)
             let candidate = words(location.getUniqueLongName())
             guard !full.isEmpty, !candidate.isEmpty else { return nil }
             guard let position = position else { return full == candidate ? 0 : nil }
             guard location.coord != nil else { return nil }
             let distance = location.getDistance(from: position)
-            guard distance <= 600 else { return nil }
-            let (stop, city) = parts
             let modes = location.products ?? []
             let rail = modes.contains(.suburbanTrain) || modes.contains(.regionalTrain) || modes.contains(.highSpeedTrain)
             let metro = modes.contains(.subway)
+            if let hub = hub {
+                return rail && words(hub) == candidate && distance <= 15_000 ? 11 : nil
+            }
+            guard distance <= 600 else { return nil }
+            let (stop, city) = parts
             let local = words(stop)
             let place = words(city)
             let qualified = local.union(place)
             let marker = stop.uppercased()
             let subwayOnly = marker.hasSuffix("(U)")
             let trainOnly = marker.hasSuffix("(S)") || marker.hasSuffix("(TIEF)")
+            let interchange = marker.hasSuffix("(S+U)") || marker.hasSuffix("(U+S)")
             if subwayOnly || trainOnly {
                 // A bus stop called "U Markt" is not necessarily the underground station.
                 guard subwayOnly ? metro : rail else { return nil }
@@ -163,13 +304,22 @@ public class DbProvider: AbstractNetworkProvider {
             if distance <= 160, local.count >= 2, local == candidate, location.place != nil { return 2 }
             if full.isSubset(of: candidate), full.count >= 2, distance <= 200 { return 3 }
 
-            guard distance <= 200 else { return nil }
             let modal = Set(["u", "s"])
-            if subwayOnly || trainOnly || marker.hasSuffix("(S+U)") || marker.hasSuffix("(U+S)") {
+            var exact = qualified == candidate || (!local.isEmpty && local == candidate)
+            if subwayOnly || trainOnly || interchange {
                 let base = local.subtracting(modal.union(["tief"]))
+                // "Wandsbeker Chaussee (Hammer Straße) (S+U)", only if no stop carries the full name.
+                let plain = words(stop.replacingOccurrences(of: #"\s*\([^()]*\)"#, with: "", options: .regularExpression))
+                    .subtracting(modal.union(["tief"]))
                 let target = candidate.subtracting(modal)
-                if !base.isEmpty, target == base || target == base.union(place) { return 4 }
-                if subwayOnly || trainOnly, !base.isEmpty, location.place == nil || words(location.place ?? "") == place,
+                if !base.isEmpty, target == base || target == base.union(place) {
+                    if distance <= 200 { return 4 }
+                    exact = true
+                } else if !plain.isEmpty, target == plain || target == plain.union(place) {
+                    exact = true
+                }
+                if distance <= 200, subwayOnly || trainOnly, !base.isEmpty,
+                   location.place == nil || words(location.place ?? "") == place,
                    let bracket = title.range(of: #" \([^()]+\)$"#, options: .regularExpression),
                    words(String(title[bracket])).isDisjoint(with: ["nord", "süd", "ost", "west", "oben", "tief"]),
                    words(String(title[..<bracket.lowerBound])).subtracting(modal) == base {
@@ -177,33 +327,38 @@ public class DbProvider: AbstractNetworkProvider {
                 }
             }
 
-            // E.g. "Bahnhof, Neubiberg" vs "Neubiberg", or "Fulda" vs "Fulda Bahnhof".
-            // Require rail service and all remaining name components, not just the city.
-            if rail, !qualified.isEmpty {
-                let base = qualified.subtracting(["bhf"])
-                let target = candidate.subtracting(["bhf"])
-                if !base.isEmpty, base == target, qualified.contains("bhf") || candidate.contains("bhf") { return 5 }
-                // Place-prefixed railway stops such as "Hamburg-Altona" and "Hamburg Jungfernstieg".
-                if city.isEmpty, let split = stop.firstIndex(where: { $0 == "-" || $0 == " " }),
-                   distance <= (stop[split] == "-" ? 160 : 120), stop[..<split].count >= 4 {
-                    let suffix = words(String(stop[stop.index(after: split)...]))
-                    if suffix.count == 1, let direction = suffix.first, ["ost", "west", "nord", "süd"].contains(direction),
-                       candidate == [direction + "bhf"], distance <= 100 { return 6 }
-                    let bare = String(title.prefix { $0 != "(" })
-                    if !suffix.isEmpty, suffix == words(bare), suffix.isDisjoint(with: ["hbf", "bhf", "ost", "west", "nord", "süd"]),
-                       words(title).subtracting(suffix).isDisjoint(with: ["ost", "west", "nord", "süd", "tief"]) {
-                        return 6
+            if distance <= 200 {
+                // E.g. "Bahnhof, Neubiberg" vs "Neubiberg", or "Fulda" vs "Fulda Bahnhof".
+                // Require rail service and all remaining name components, not just the city.
+                if rail, !qualified.isEmpty {
+                    let base = qualified.subtracting(["bhf"])
+                    let target = candidate.subtracting(["bhf"])
+                    if !base.isEmpty, base == target, qualified.contains("bhf") || candidate.contains("bhf") { return 5 }
+                    // Place-prefixed railway stops such as "Hamburg-Altona" and "Hamburg Jungfernstieg".
+                    if city.isEmpty, let split = stop.firstIndex(where: { $0 == "-" || $0 == " " }),
+                       distance <= (stop[split] == "-" ? 160 : 120), stop[..<split].count >= 4 {
+                        let suffix = words(String(stop[stop.index(after: split)...]))
+                        if suffix.count == 1, let direction = suffix.first, ["ost", "west", "nord", "süd"].contains(direction),
+                           candidate == [direction + "bhf"], distance <= 100 { return 6 }
+                        let bare = String(title.prefix { $0 != "(" })
+                        if !suffix.isEmpty, suffix == words(bare), suffix.isDisjoint(with: ["hbf", "bhf", "ost", "west", "nord", "süd"]),
+                           words(title).subtracting(suffix).isDisjoint(with: ["ost", "west", "nord", "süd", "tief"]) {
+                            return 6
+                        }
                     }
                 }
+                if distance <= 50, let municipality = location.place {
+                    if words(municipality) == place, abbreviated(stop, title, matchingPlace: true) { return 7 }
+                    if abbreviated(stop, municipality + " " + title) { return 7 }
+                }
+                if distance <= 50, local.count >= 2 {
+                    let district = title.replacingOccurrences(of: #"(?i)\(Kr\.? [^)]+\)"#, with: "", options: .regularExpression)
+                    if district != title, words(district) == local { return 7 }
+                }
             }
-            if distance <= 50, let municipality = location.place {
-                if words(municipality) == place, abbreviated(stop, title, matchingPlace: true) { return 7 }
-                if abbreviated(stop, municipality + " " + title) { return 7 }
-            }
-            if distance <= 50, local.count >= 2 {
-                let district = title.replacingOccurrences(of: #"(?i)\(Kr\.? [^)]+\)"#, with: "", options: .regularExpression)
-                if district != title, words(district) == local { return 7 }
-            }
+            // The same name a little further away, e.g. a stop moved along its street.
+            if exact { return 8 }
+            if distance <= 60, containment(location) != nil { return 9 }
             return nil
         }
 
@@ -212,28 +367,44 @@ public class DbProvider: AbstractNetworkProvider {
         }
 
         func select(_ candidates: [Location], permanent: Bool) throws -> Location? {
-            let ranked = candidates.compactMap { item -> (Location, Int, Double)? in
-                guard let rank = score(item) else { return nil }
-                let distance = position.map { item.getDistance(from: $0) } ?? 0
-                return (item, rank, distance)
+            struct Hit { let group: Group; let rank: Int; let extra: Int; let distance: Double }
+            let hits = Self.group(candidates).compactMap { group -> Hit? in
+                let scored = group.members.compactMap { item -> Hit? in
+                    guard let rank = score(item) else { return nil }
+                    let distance = position.map { item.getDistance(from: $0) } ?? 0
+                    return Hit(group: group, rank: rank, extra: rank == 9 ? containment(item) ?? 0 : 0, distance: distance)
+                }
+                return scored.min { ($0.rank, $0.extra, $0.distance) < ($1.rank, $1.extra, $1.distance) }
             }
-            guard let bestRank = ranked.map({ $0.1 }).min() else { return nil }
+            guard let best = hits.min(by: { ($0.rank, $0.extra) < ($1.rank, $1.extra) }) else { return nil }
+            let top = hits.filter { $0.rank == best.rank && $0.extra == best.extra }.sorted { $0.distance < $1.distance }
             if permanent {
-                // A fuzzy tie must survive as a legacy ID, even if a second search
-                // would return only one of the alternatives.
-                let best = ranked.filter { $0.1 == bestRank }.sorted { $0.2 < $1.2 }
-                guard let first = best.first, position != nil, first.2 <= 200 else { return nil }
-                if best.dropFirst().contains(where: { $0.2 - first.2 < 30 }) {
+                // A fuzzy tie between different stops must survive as a legacy ID, even if a
+                // second search would return only one of the alternatives.
+                guard let first = top.first, position != nil else { return nil }
+                if top.dropFirst().contains(where: { $0.distance - first.distance < 30 }) {
                     throw StationResolutionError.ambiguous
                 }
-                return first.0
+                return first.group.representative
             }
-            let best = ranked.filter { $0.1 == bestRank }
             // A German station may also be listed by neighbouring countries' feeds.
-            let german = best.filter { $0.0.id?.hasPrefix("de_") == true }
-            let ordered = (german.isEmpty ? best : german).sorted { $0.2 < $1.2 }
-            if ordered.count > 1, ordered[1].2 - ordered[0].2 < 30 { return nil }
-            return ordered.first?.0
+            let german = top.filter { $0.group.representative.id?.hasPrefix("de_") == true }
+            let ordered = german.isEmpty ? top : german
+            if ordered.count > 1, ordered[1].distance - ordered[0].distance < 30 { return nil }
+            return ordered.first?.group.representative
+        }
+
+        /// Last resort for renamed stops: one stop right at the saved position and nothing
+        /// else nearby, e.g. "Hittfeld IGS" → "Hittfeld, Realschule".
+        func nearest(_ candidates: [Location]) -> Location? {
+            guard hub == nil, let position = position else { return nil }
+            let near = Self.group(candidates).compactMap { group -> (Location, Double)? in
+                let distances = group.members.filter { $0.coord != nil }.map { $0.getDistance(from: position) }
+                return distances.min().map { (group.representative, $0) }
+            }.sorted { $0.1 < $1.1 }
+            guard let first = near.first, first.1 <= 100 else { return nil }
+            if near.count > 1, near[1].1 < max(5 * first.1, 100) { return nil }
+            return first.0
         }
     }
 
@@ -276,29 +447,30 @@ public class DbProvider: AbstractNetworkProvider {
             completion(request("find"), .success(hit))
             return
         }
-        func lookup(_ position: CLLocation?) {
+        // 1. stops around the saved position, 2. a name search, 3. a renamed stop at the position.
+        func lookup(_ position: CLLocation?, nearby: [Location]) {
             var body: [String: Any] = ["limit": 16, "granularity": "station"]
             if let position = position {
                 body["lat"] = position.coordinate.latitude
                 body["lng"] = position.coordinate.longitude
             } else {
-                body["query"] = permanent ? legacy.searchName : legacy.name.components(separatedBy: ",").reversed()
-                    .map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
+                body["query"] = legacy.hub ?? (permanent ? legacy.searchName : legacy.name.components(separatedBy: ",").reversed()
+                    .map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", "))
             }
             let req = request("find", body)
             chain.track(makeRequest(req) {
                 let candidates = try self.stations(self.getResponse(from: req))
-                if let match = try legacy.select(candidates, permanent: permanent) {
+                if let match = try legacy.select(candidates, permanent: permanent) ?? (position == nil ? legacy.nearest(nearby) : nil) {
                     self.resolvedStations.setObject(match, forKey: key)
                     completion(req, .success(match))
                 } else if position != nil {
-                    lookup(nil)
+                    lookup(nil, nearby: candidates)
                 } else {
                     completion(req, .success(nil))
                 }
             } errorHandler: { completion(req, .failure($0)) })
         }
-        lookup(legacy.position)
+        lookup(legacy.hub == nil ? legacy.position : nil, nearby: [])
     }
 
     private func splitStation(_ title: String) -> (name: String, place: String?) {
@@ -344,10 +516,15 @@ public class DbProvider: AbstractNetworkProvider {
                         products: products.isEmpty ? nil : products)
     }
 
-    private func stations(_ json: JSON) throws -> [Location] {
+    func stations(_ json: JSON) throws -> [Location] {
         guard let rows = json["matches"].array else { throw ParseError(reason: "ImTakt: missing matches") }
         var seen = Set<String>()
         return rows.compactMap(station).filter { seen.insert($0.id ?? "").inserted }
+    }
+
+    /// One entry per stop, not one per street side. Its board includes the other sides.
+    private func collapse(_ stations: [Location]) -> [Location] {
+        LegacyStation.group(stations).map(\.representative)
     }
 
     private func acceptsStations(_ types: [LocationType]?) -> Bool {
@@ -381,7 +558,7 @@ public class DbProvider: AbstractNetworkProvider {
         let key = query.contains("_") && validID(query) ? "stopId" : "query"
         let req = request("find", [key: query, "limit": limit, "granularity": "station"])
         return load(req, completion: completion, failure: SuggestLocationsResult.failure) { json in
-            let locations = try self.stations(json).prefix(limit)
+            let locations = self.collapse(try self.stations(json)).prefix(limit)
             return .success(locations: locations.enumerated().map {
                 SuggestedLocation(location: $0.element, priority: limit - $0.offset)
             })
@@ -403,7 +580,7 @@ public class DbProvider: AbstractNetworkProvider {
         let req = request("find", ["lat": center.coordinate.latitude, "lng": center.coordinate.longitude,
                                    "granularity": "station", "limit": limit])
         return load(req, completion: completion, failure: NearbyLocationsResult.failure) { json in
-            let matches = try self.stations(json).filter {
+            let matches = self.collapse(try self.stations(json)).filter {
                 $0.coord != nil && (maxDistance <= 0 || $0.getDistance(from: center) <= Double(maxDistance))
             }.sorted { $0.getDistance(from: center) < $1.getDistance(from: center) }
             return .success(locations: Array(matches.prefix(limit)))
@@ -463,11 +640,29 @@ public class DbProvider: AbstractNetworkProvider {
         let limit = maxDepartures > 0 ? min(maxDepartures, 80) : 40
         var body: [String: Any] = ["direction": departures ? "depart" : "arrive", "limit": limit, "windowMinutes": 720]
         if let time = time { body["at"] = Self.seconds.string(from: time) }
+        func status(_ id: String) -> HttpRequest {
+            var query = body
+            query["stopId"] = id
+            return request("status", query)
+        }
         func fetch(_ resolved: String) -> AsyncRequest {
-            body["stopId"] = resolved
-            return load(request("status", body), completion: completion, failure: QueryDeparturesResult.failure) { json in
-                try self.board(json, id: stationId, limit: limit, resolvedID: resolved)
+            let chain = RunRequest(task: nil)
+            let main = status(resolved)
+            func finish(_ json: JSON, _ sides: [JSON]) {
+                do {
+                    completion(main, try self.board(json, id: stationId, limit: limit, resolvedID: resolved, siblings: sides))
+                } catch {
+                    completion(main, .failure(error))
+                }
             }
+            chain.track(makeRequest(main) {
+                let json = try self.getResponse(from: main)
+                guard let stop = self.station(json["station"]), stop.id == resolved else { return finish(json, []) }
+                self.siblings(of: stop, chain: chain) { ids in
+                    self.collect(ids.map(status), chain: chain) { finish(json, $0) }
+                }
+            } errorHandler: { completion(main, .failure($0)) })
+            return chain
         }
         if let legacy = LegacyStation(stationId) {
             let chain = RunRequest(task: nil)
@@ -488,7 +683,41 @@ public class DbProvider: AbstractNetworkProvider {
         return fetch(stationId)
     }
 
-    func board(_ json: JSON, id: String, limit: Int, resolvedID: String? = nil) throws -> QueryDeparturesResult {
+    private let siblingStations = NSCache<NSString, NSArray>()
+
+    /// Same-named ImTakt stations around a stop, e.g. the other side of the street.
+    private func siblings(of stop: Location, chain: RunRequest, completion: @escaping ([String]) -> Void) {
+        guard let id = stop.id, let coord = stop.coord else { return completion([]) }
+        if let cached = siblingStations.object(forKey: id as NSString) as? [String] { return completion(cached) }
+        let req = request("find", ["lat": Double(coord.lat) / 1e6, "lng": Double(coord.lon) / 1e6,
+                                   "granularity": "station", "limit": 16])
+        chain.track(makeRequest(req) {
+            let nearby = try self.stations(self.getResponse(from: req)).filter { $0.id != id }
+            let ids = (LegacyStation.group([stop] + nearby).first?.members ?? []).compactMap(\.id).filter { $0 != id }
+            self.siblingStations.setObject(ids as NSArray, forKey: id as NSString)
+            completion(ids)
+        } errorHandler: { _ in completion([]) })
+    }
+
+    /// Load the boards of all street sides. A missing side must not hide the others.
+    private func collect(_ requests: [HttpRequest], chain: RunRequest, completion: @escaping ([JSON]) -> Void) {
+        guard !requests.isEmpty else { return completion([]) }
+        let lock = NSLock()
+        var results = [JSON?](repeating: nil, count: requests.count), open = requests.count
+        for (index, req) in requests.enumerated() {
+            func done(_ json: JSON?) {
+                lock.lock()
+                results[index] = json
+                open -= 1
+                let finished = open == 0
+                lock.unlock()
+                if finished { completion(results.compactMap { $0 }) }
+            }
+            chain.track(makeRequest(req) { done(try self.getResponse(from: req)) } errorHandler: { _ in done(nil) })
+        }
+    }
+
+    func board(_ json: JSON, id: String, limit: Int, resolvedID: String? = nil, siblings: [JSON] = []) throws -> QueryDeparturesResult {
         guard let stop = station(json["station"]), let rows = json["departures"].array else {
             throw ParseError(reason: "ImTakt: missing station board")
         }
@@ -501,21 +730,39 @@ public class DbProvider: AbstractNetworkProvider {
         }
         // Both directions use the same departures array. Bahnfinder requires a
         // journey context when a row is tapped, including for bus and tram.
-        let entries = rows.compactMap { row -> Departure? in
-            guard let planned = date(row["plannedTime"]), let context = journey(row) else { return nil }
-            if stop.id != id {
-                context.savedStationID = id
-                context.imTaktStationID = stop.id
+        func entries(_ rows: [JSON], at side: Location) -> [Departure] {
+            rows.compactMap { row -> Departure? in
+                guard let planned = date(row["plannedTime"]), let context = journey(row) else { return nil }
+                if side.id != id {
+                    context.savedStationID = id
+                    context.imTaktStationID = side.id
+                }
+                let predicted = row["realTime"].boolValue ? date(row["predictedTime"]) : nil
+                return Departure(plannedTime: planned, predictedTime: predicted, line: line(row),
+                                 position: row["platform"].string, plannedPosition: row["scheduledPlatform"].string,
+                                 cancelled: cancelled(row), destination: Location(anyName: row["direction"].string),
+                                 capacity: nil, message: message(row), journeyContext: context)
             }
-            let predicted = row["realTime"].boolValue ? date(row["predictedTime"]) : nil
-            return Departure(plannedTime: planned, predictedTime: predicted, line: line(row),
-                             position: row["platform"].string, plannedPosition: row["scheduledPlatform"].string,
-                             cancelled: cancelled(row), destination: Location(anyName: row["direction"].string),
-                             capacity: nil, message: message(row), journeyContext: context)
         }
-        if !rows.isEmpty && entries.isEmpty { throw ParseError(reason: "ImTakt: no usable board entries") }
+        var items = entries(rows, at: stop)
+        if !rows.isEmpty && items.isEmpty { throw ParseError(reason: "ImTakt: no usable board entries") }
+        // A full side ends earlier than the others. Do not show a later window with that side missing.
+        var horizon = rows.count >= limit ? items.last?.plannedTime : nil
+        var seen = Set(items.map { "\(($0.journeyContext as? DbJourneyContext)?.journeyId ?? "")@\($0.plannedTime.timeIntervalSince1970)" })
+        for other in siblings {
+            guard let side = station(other["station"]), side.id != stop.id, let sideRows = other["departures"].array else { continue }
+            let extra = entries(sideRows, at: side).filter {
+                seen.insert("\(($0.journeyContext as? DbJourneyContext)?.journeyId ?? "")@\($0.plannedTime.timeIntervalSince1970)").inserted
+            }
+            if sideRows.count >= limit, let last = extra.last?.plannedTime { horizon = min(horizon ?? last, last) }
+            items += extra
+        }
+        if !siblings.isEmpty {
+            items = items.enumerated().sorted { ($0.element.plannedTime, $0.offset) < ($1.element.plannedTime, $1.offset) }.map(\.element)
+            if let horizon = horizon { items = items.filter { $0.plannedTime <= horizon } }
+        }
         return .success(departures: [StationDepartures(stopLocation: alias(stop, id: id),
-                                                       departures: Array(entries.prefix(limit)), lines: [])])
+                                                       departures: Array(items.prefix(limit)), lines: [])])
     }
 
     // MARK: Stops, trips and walks
