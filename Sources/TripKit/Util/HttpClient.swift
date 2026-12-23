@@ -38,7 +38,7 @@ public class HttpClient: NSObject {
             urlRequest.setValue(value, forHTTPHeaderField: header)
         }
         
-        if let payload = httpRequest.postPayload {
+        if !httpRequest.containsPrivateLocation, let payload = httpRequest.postPayload {
             os_log("making http request to %{public}@: %{public}@", log: .requestLogger, type: .default, url.absoluteString, payload.replacingOccurrences(of: "\"auth\":\\s*(\\{[^}]*\\})", with: "\"auth\":<private>", options: .regularExpression))
         } else {
             os_log("making http request to %{public}@", log: .requestLogger, type: .default, url.absoluteString)
@@ -148,6 +148,7 @@ extension URLSession {
 
 public class HttpRequest {
     public let urlBuilder: UrlBuilder
+    var containsPrivateLocation = false
     public var postPayload: String?
     public var contentType: String?
     public var userAgent: String?
